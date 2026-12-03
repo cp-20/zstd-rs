@@ -12,7 +12,7 @@ fuzz_target!(|data: &[u8]| {
         // encode は入力によらず成功するはずだが、エラーでもパニックしない
         return;
     };
-    let decoded = shiguredo_zstd::decoder::decode(&compressed)
-        .expect("エンコード出力は必ず復号できるはず");
+    let decoded =
+        shiguredo_zstd::decoder::decode(&compressed).expect("エンコード出力は必ず復号できるはず");
     assert_eq!(decoded, data, "ラウンドトリップで元データに戻らない");
 });
