@@ -1,0 +1,5 @@
+# ライブラリクレートのため MSRV と同じバージョンを channel に指定する
+# "stable" を指定すると cargo clippy などが MSRV ではなく最新の stable で動いてしまうため
+[toolchain]
+channel = "1.95"
+components = ["rustfmt", "clippy"]

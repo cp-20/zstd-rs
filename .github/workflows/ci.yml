@@ -1,0 +1,148 @@
+# push と pull request でライブラリを検証する。性能計測は bench.yml で別に実行する。
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# 必要な最小限の権限だけを与える
+permissions:
+  contents: read
+
+env:
+  SILESIA_URL: https://sun.aei.polsl.pl/~sdeor/corpus/silesia.zip
+  SILESIA_SHA256: 0626e25f45c0ffb5dc801f13b7c82a3b75743ba07e3a71835a41e3d9f63c77af
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml が指定する Rust 1.95 と rustfmt / clippy を導入する
+      - name: Install Rust
+        run: rustup toolchain install
+
+      # 公式 zstd の C 実装をビルドするため、C コンパイラの情報も残す
+      - name: Show toolchain information
+        run: |
+          rustc --version
+          cargo --version
+          cc --version | head -n 1
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      # コーパスはリポジトリに含めず、毎回チェックサムを検証して取得する。
+      # 相互運用テストが実データでも回るようにする。
+      - name: Download Silesia corpus
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/zstd-interop.XXXXXX")"
+          archive="$work/silesia.zip"
+          corpus="$work/corpus"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            --output "$archive" "$SILESIA_URL"
+          printf '%s  %s\n' "$SILESIA_SHA256" "$archive" | sha256sum --check -
+          unzip -q "$archive" -d "$corpus"
+          printf 'ZSTD_INTEROP_CORPUS=%s\n' "$corpus" >> "$GITHUB_ENV"
+
+      # 単体テスト、PBT、公式 zstd との相互運用テストをまとめて実行する
+      - name: Run tests
+        run: cargo test --workspace --locked
+
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm-bench
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # wasm ラッパーを wasm32 向けにビルドできるか確認する
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      - name: Set up Vite+
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: wasm-bench
+          node-version: "26"
+          cache: false
+          run-install: false
+
+      - name: Install npm dependencies
+        run: vp install --frozen-lockfile
+
+      # wasm-bindgen はクレートと CLI のバージョンを揃える
+      - name: Install wasm-bindgen CLI
+        run: |
+          expected="wasm-bindgen 0.2.130"
+          if [[ "$(wasm-bindgen --version 2>/dev/null || true)" != "$expected" ]]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
+          fi
+
+      # 最適化ツールはベンチマークと同じ 133 に固定する
+      - name: Install Binaryen
+        run: |
+          installed="$(wasm-opt --version 2>/dev/null | awk '{print $3}' || true)"
+          if [[ "$installed" == 133 ]]; then
+            exit 0
+          fi
+          version=version_133
+          work="$(mktemp -d "$RUNNER_TEMP/binaryen.XXXXXX")"
+          archive="binaryen-${version}-x86_64-linux.tar.gz"
+          curl --fail --location --output "$work/$archive" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${version}/${archive}"
+          printf '%s  %s\n' 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 \
+            "$work/$archive" | sha256sum --check -
+          tar -xzf "$work/$archive" -C "$work"
+          printf '%s\n' "$work/binaryen-${version}/bin" >> "$GITHUB_PATH"
+
+      - name: Check wasm crate
+        run: |
+          cargo fmt --manifest-path wasm/Cargo.toml -- --check
+          cargo clippy --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --locked --no-default-features -- -D warnings
+
+      # 型検査は ../pkg のバインディングを読むため、先に速度計測用をビルドする
+      - name: Build wasm
+        run: bash scripts/build-wasm.sh
+
+      - name: Check TypeScript
+        run: |
+          vp check
+          vp exec tsc --noEmit
+
+  fuzz:
+    name: Fuzz targets
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # fuzz/rust-toolchain.toml が nightly を指定する
+      - name: Install Rust
+        run: rustup toolchain install nightly
+
+      - name: Build fuzz targets
+        run: cargo check --manifest-path fuzz/Cargo.toml --locked

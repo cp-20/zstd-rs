@@ -1,0 +1,34 @@
+[package]
+name = "fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[[bin]]
+bench = false
+doc = false
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "decode_dictionary"
+path = "fuzz_targets/decode_dictionary.rs"
+test = false
+
+[[bin]]
+bench = false
+doc = false
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# テスト対象ライブラリ
+shiguredo_zstd = { path = ".." }

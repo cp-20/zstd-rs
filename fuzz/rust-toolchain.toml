@@ -1,0 +1,4 @@
+# cargo-fuzz は -Zsanitizer などの nightly 専用オプションを使うため、
+# fuzz/ 配下では nightly を使う
+[toolchain]
+channel = "nightly"

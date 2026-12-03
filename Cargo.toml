@@ -1,0 +1,36 @@
+[package]
+name = "shiguredo_zstd"
+version = "2026.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Zstandard (RFC 8878) Library"
+readme = "README.md"
+homepage = "https://github.com/shiguredo/zstd-rs"
+repository = "https://github.com/shiguredo/zstd-rs"
+license = "Apache-2.0"
+# crates.io に公開するファイルをライブラリ本体と利用者向けドキュメントに限定する
+include = ["/LICENSE", "/README.md", "/src/**"]
+
+[dependencies]
+
+[dev-dependencies]
+# 相互運用テストで、公式 zstd の C 実装に復号させる。
+# vendored で同梱の C ソースをビルドし、zdict_builder で整形済み辞書を作る。
+# ライブラリ自身の依存ではないため、利用者のビルドには含まれない。
+zstd = {
+  version = "0.14",
+  default-features = false,
+  features = [
+    "vendored",
+    "zdict_builder",
+  ]
+}
+
+[workspace]
+members = ["pbt"]
+# fuzz と wasm-bench は独立した Cargo プロジェクトのため workspace から外す
+exclude = ["fuzz", "wasm-bench"]
+
+[profile.release]
+# 堅牢性優先のためデバッグシンボルを残す
+debug = true

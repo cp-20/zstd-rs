@@ -1,0 +1,148 @@
+# 通常の CI とは別に、GitHub ホストの Ubuntu 26.04 x86_64 で手動計測する。
+name: WebAssembly Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同じリポジトリのベンチマーク同士は重ねて実行しない。
+concurrency:
+  group: zstd-rs-benchmark
+  cancel-in-progress: false
+
+jobs:
+  wasm-bench:
+    name: Wasm Benchmark
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm-bench
+    env:
+      NO_COLOR: "1"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      # wasm-bindgen はクレートと CLI のバージョンを揃える。
+      - name: Install wasm-bindgen CLI
+        run: |
+          expected="wasm-bindgen 0.2.130"
+          if [[ "$(wasm-bindgen --version 2>/dev/null || true)" != "$expected" ]]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
+          fi
+
+      # ランナーに異なる版が入っていても、比較用の最適化ツールは 133 に固定する。
+      - name: Install Binaryen
+        run: |
+          installed="$(wasm-opt --version 2>/dev/null | awk '{print $3}' || true)"
+          if [[ "$installed" == 133 ]]; then
+            exit 0
+          fi
+          version=version_133
+          work="$(mktemp -d "$RUNNER_TEMP/binaryen.XXXXXX")"
+          archive="binaryen-${version}-x86_64-linux.tar.gz"
+          curl --fail --location --output "$work/$archive" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${version}/${archive}"
+          printf '%s  %s\n' 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 \
+            "$work/$archive" | sha256sum --check -
+          tar -xzf "$work/$archive" -C "$work"
+          printf '%s\n' "$work/binaryen-${version}/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Vite+
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: wasm-bench
+          node-version: "26"
+          cache: false
+          run-install: false
+
+      - name: Install npm dependencies
+        run: vp install --frozen-lockfile
+
+      # 実行ごとに、ブラウザーと起動に必要なシステムライブラリを導入する。
+      - name: Install Playwright Chromium
+        run: vp exec playwright install --with-deps chromium
+
+      - name: Download Silesia corpus
+        run: bash scripts/download-corpus.sh
+
+      - name: Check wasm crate
+        run: |
+          cargo fmt --manifest-path wasm/Cargo.toml -- --check
+          cargo clippy --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy --manifest-path wasm/Cargo.toml --target wasm32-unknown-unknown --locked --no-default-features -- -D warnings
+
+      - name: Build benchmark and standalone wasm
+        run: |
+          bash scripts/build-wasm.sh
+          bash scripts/build-wasm.sh --standalone
+
+      - name: Check TypeScript
+        run: |
+          vp check
+          vp exec tsc --noEmit
+
+      - name: Record benchmark environment
+        run: |
+          {
+            printf '## Measurement environment\n\n```text\n'
+            printf 'Commit: %s\nArchitecture: %s\n' "$GITHUB_SHA" "$(uname -m)"
+            awk -F '"' '/^PRETTY_NAME=/ { print "OS: " $2 }' /etc/os-release
+            LC_ALL=C lscpu | awk -F ': *' '$1 == "Model name" { print "CPU: " $2 }'
+            rustc --version
+            wasm-bindgen --version
+            wasm-opt --version
+            vp exec node --version
+            vp exec node --input-type=module <<'JS'
+          import { chromium } from '@playwright/test';
+          const browser = await chromium.launch();
+          try {
+            console.log(`Chromium: ${browser.version()}`);
+          } finally {
+            await browser.close();
+          }
+          JS
+            printf '```\n\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Measure standalone wasm sizes
+        run: |
+          # JavaScript を含めず、辞書あり / なしをともに扱える単体ファイルを比較する。
+          rust_wasm=pkg/standalone/zstd_rs_wasm_bg.wasm
+          bokuweb_wasm=node_modules/@bokuweb/zstd-wasm/dist/web/zstd.wasm
+          rust_bytes="$(wc -c < "$rust_wasm")"
+          bokuweb_bytes="$(wc -c < "$bokuweb_wasm")"
+          {
+            printf '## Standalone WebAssembly binary size\n\n'
+            printf '| Module | Bytes |\n| --- | ---: |\n'
+            printf '| `shiguredo/zstd-rs` | %s |\n' "$rust_bytes"
+            printf '| `bokuweb/zstd-wasm` | %s |\n\n' "$bokuweb_bytes"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run wasm benchmark
+        run: vp exec playwright test 2>&1 | tee "$RUNNER_TEMP/zstd-rs-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log"
+
+      - name: Write wasm benchmark summary
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/zstd-rs-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log"
+          if [[ ! -f "$log" ]]; then
+            exit 0
+          fi
+          {
+            printf '## Browser benchmark\n\n```text\n'
+            # ファイル別の値、集約値、速度比、各段階の線形メモリを残す。
+            awk '/^(ファイル|dickens|xml|ooffice|nci|mozilla|samba|zstd-rs|zstd-emscripten|ruzstd|圧縮速度比|復号速度比|wasm メモリ|wasm バイナリ)/' "$log"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

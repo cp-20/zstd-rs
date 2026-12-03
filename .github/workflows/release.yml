@@ -1,0 +1,149 @@
+# タグ push で GitHub Release を作成し、crates.io に公開する。
+# crates.io の認証は trusted publishing (OIDC) を使い、長期の API トークンは持たない。
+name: Release
+
+on:
+  push:
+    tags:
+      - "*"
+
+# 必要な最小限の権限だけを与える
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify-version:
+    name: "Verify the tag matches the crate version"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml が指定する Rust 1.95 を導入する
+      - run: rustup show
+
+      # タグと Cargo.toml のバージョンが食い違ったまま公開すると、
+      # 利用者の依存解決が失敗するため、リリースの作成前にここで止める。
+      - name: Verify the tag matches the crate version
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF/refs\/tags\//}"
+          VERSION="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "shiguredo_zstd") | .version')"
+          if [ "$TAG" != "$VERSION" ]; then
+            echo "::error::tag $TAG does not match crate version $VERSION"
+            exit 1
+          fi
+          echo "tag and crate version match: $VERSION"
+
+      # 公開される内容がそのままビルドできることを確認する
+      - name: Verify the package
+        run: cargo publish --dry-run --locked
+
+  check-published:
+    name: "Check whether the version is already published"
+    needs: [verify-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      published: ${{ steps.check.outputs.published }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml が指定する Rust 1.95 を導入する
+      - run: rustup show
+
+      # 初回リリースは trusted publishing を設定できないため手動で公開する。
+      # 公開済みなら公開ジョブを丸ごと skip し、OIDC の認証失敗を避ける。
+      - name: Check crates.io
+        id: check
+        run: |
+          set -euo pipefail
+          VERSION="$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "shiguredo_zstd") | .version')"
+          # cargo info は workspace 内で実行すると path 依存のローカルクレートを
+          # 解決してしまうため、workspace 外で実行する
+          if (cd /tmp && cargo info "shiguredo_zstd@${VERSION}" >/dev/null 2>&1); then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "shiguredo_zstd ${VERSION} is already published"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            echo "shiguredo_zstd ${VERSION} is not published yet"
+          fi
+
+  github-release:
+    name: "Create GitHub Release"
+    needs: [verify-version]
+    # ubuntu-slim には gh と git が導入済みで、このジョブは Rust を必要としない
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.get_version.outputs.VERSION }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get the version
+        id: get_version
+        run: echo "VERSION=${GITHUB_REF/refs\/tags\//}" >> "$GITHUB_OUTPUT"
+
+      # canary は安定版として解決されないよう prerelease にする
+      - name: Create Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.get_version.outputs.VERSION }}"
+          if [[ "$VERSION" == *canary* ]]; then
+            gh release create "$VERSION" \
+              --prerelease \
+              --title "$VERSION" \
+              --notes "Release $VERSION"
+          else
+            gh release create "$VERSION" \
+              --title "$VERSION" \
+              --notes "Release $VERSION"
+          fi
+
+  publish:
+    name: "Publish to crates.io"
+    needs: [check-published, github-release]
+    # 手動公開済みのバージョンでは OIDC 認証を行わない
+    if: needs.check-published.outputs.published == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # crates.io の trusted publishing に設定する environment 名と揃える
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml が指定する Rust 1.95 を導入する
+      - run: rustup show
+
+      - name: Authenticate with crates.io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish

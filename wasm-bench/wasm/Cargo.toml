@@ -1,0 +1,32 @@
+[package]
+name = "zstd_rs_wasm"
+# ベンチマーク結果に本体のバージョンを出すため、本体と揃える
+version = "2026.0.0"
+edition = "2024"
+# 本体と同じ MSRV に合わせる
+rust-version = "1.95"
+publish = false
+
+[features]
+# 速度計測では同梱し、単体サイズの計測では外す。
+default = ["compare-ruzstd"]
+compare-ruzstd = ["dep:ruzstd"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# ake が使っている pure Rust 実装。比較対象としてだけ入れる。
+ruzstd = { version = "=0.9.1", default-features = false, optional = true }
+# 計測対象
+shiguredo_zstd = { path = "../.." }
+# wasm-bindgen CLI とスキーマバージョンを一致させる必要があるため完全固定する
+wasm-bindgen = "=0.2.130"
+
+# 親ワークスペースから独立させる
+[workspace]
+
+[profile.release]
+# 速度計測用と単体サイズ計測用で同じ最適化を使う。
+lto = "thin"
+codegen-units = 1

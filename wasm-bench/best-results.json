@@ -1,0 +1,32 @@
+{
+  "updatedAt": "2026-12-03",
+  "note": "最良値は Chromium の保存済み計測から取った項目別の記録で、同時達成値ではない。既定設定の速度は基準版と交互に 3 回ずつ実行した中央値。メモリの既定指標は単独ページで 6 ファイルを通常順に圧縮してから集約フレームを復号したときの線形メモリサイズ。バイナリは ruzstd を含む。",
+  "chromium": "159.0.8154.6",
+  "archivedRuns": 122,
+  "runsMeetingAllTargets": 63,
+  "ratioGate": 0.442,
+  "minCompressMibPerSecond": 224,
+  "minDecompressMibPerSecond": 554,
+  "zstdRs": {
+    "bestCompressMibPerSecondOverall": 329.8,
+    "bestCompressMibPerSecondUnderRatioGate": 329.8,
+    "bestCompressRatio": 0.381762,
+    "bestDecompressMibPerSecond": 596.6,
+    "bestWasmMemoryMiB": 69.875,
+    "bestWasmBinaryKiB": 202.5078125,
+    "bestUnderAllTargets": {
+      "compressMibPerSecond": 329.8,
+      "compressRatio": 0.381762,
+      "decompressMibPerSecond": 591.9,
+      "wasmMemoryMiB": 69.875,
+      "wasmBinaryBytes": 207378
+    },
+    "currentDefaultCompressMibPerSecond": 281.6,
+    "currentDefaultCompressRatio": 0.383542,
+    "currentDefaultDecompressMibPerSecond": 581.1,
+    "currentDefaultWasmMemoryMiB": 70.3125,
+    "currentDefaultSharedWasmMemoryMiB": 94.125,
+    "currentDefaultFirstDecompressionWasmMemoryMiB": 141,
+    "currentDefaultWasmBinaryBytes": 209575
+  }
+}

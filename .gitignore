@@ -1,0 +1,14 @@
+target/
+fuzz/target/
+# libFuzzer が実行中に書く入力。生成物なのでリポジトリには置かない
+fuzz/corpus/
+
+# Agents
+.claude/
+.codex/
+
+# Python (canary.py の doctest などで生成される)
+__pycache__/
+
+# macOS
+.DS_Store
