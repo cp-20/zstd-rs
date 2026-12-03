@@ -1,7 +1,7 @@
 [package]
 name = "zstd_rs_wasm"
 # ベンチマーク結果に本体のバージョンを出すため、本体と揃える
-version = "2026.0.0"
+version = "2026.1.0-canary.0"
 edition = "2024"
 # 本体と同じ MSRV に合わせる
 rust-version = "1.95"
