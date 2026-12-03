@@ -1,0 +1,65 @@
+# ファズターゲットを手動で実行する。通常の CI ではビルド確認だけを行う。
+name: Fuzzing
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_total_time:
+        description: 各 fuzz ターゲットの最大実行時間（秒）
+        required: false
+        default: "300"
+        type: string
+
+# 必要な最小限の権限だけを与える
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-26.04
+    # cargo-fuzz の導入と 3 ターゲットの実行に加え、既定の 300 秒 x 3 より
+    # 長い実行時間を指定できるだけの余裕を取る
+    timeout-minutes: 60
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml が指定する Rust 1.95 と rustfmt / clippy を導入する
+      - name: Install Rust
+        run: rustup toolchain install
+
+      # fuzz はルートの workspace とは別の Cargo プロジェクトのため、
+      # ci.yml の fmt / clippy では検査されない。ここで検査する。
+      - name: Check the fuzz crate
+        run: |
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+
+      # fuzz ターゲットは nightly の sanitizer でビルドする
+      - name: Set up nightly Rust toolchain
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      - name: Run fuzz targets
+        working-directory: fuzz
+        env:
+          MAX_TOTAL_TIME: ${{ inputs.max_total_time }}
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            echo "=== Fuzzing ${target} ==="
+            cargo +nightly fuzz run "${target}" -- -max_total_time="${MAX_TOTAL_TIME}"
+          done
+
+      # クラッシュを再現する入力を残し、後から原因を調査できるようにする
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}
+          path: fuzz/artifacts/
+          retention-days: 7
