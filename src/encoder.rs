@@ -1017,15 +1017,8 @@ fn find_sequences_history(
                 });
                 // pos は探索時に登録済み。両端だけを位置順に登録し、次の探索に
                 // 近い候補を残す。短いマッチでは両端が重なるので全体を 1 回辿る。
-                if length > 6 {
-                    finder.insert4(pos + 1);
-                    finder.insert(pos + length - 2);
-                    finder.insert(pos + length - 1);
-                } else {
-                    for offset in 1..length {
-                        finder.insert(pos + offset);
-                    }
-                }
+                finder.insert(pos + 2);
+                finder.insert(pos + length - 2);
                 pos += length;
                 literals_start = pos;
             }
