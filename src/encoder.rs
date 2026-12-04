@@ -737,7 +737,7 @@ struct HistoryMatchFinder<'a> {
 }
 
 /// [`HistoryMatchFinder::recent`] のバケット数の対数 (2^14 × 8 バイト = 128 KiB)。
-const RECENT_HASH_LOG: u32 = 14;
+const RECENT_HASH_LOG: u32 = 15;
 
 impl<'a> HistoryMatchFinder<'a> {
     fn new(input: &'a [u8], window_size: usize) -> Self {
