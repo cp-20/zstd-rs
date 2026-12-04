@@ -21,6 +21,7 @@
 //!   に渡す。フレームの Dictionary_ID が 0 以外なのに辞書が無い、
 //!   または ID が一致しない場合はエラーになる
 //!
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::bit_reader::BackwardBitReader;
@@ -30,12 +31,6 @@ use crate::fse::{self, FseTable};
 use crate::huffman::{self, HuffmanTable};
 use crate::xxhash;
 
-/// 出力バッファをまとめて確保する単位。
-///
-/// ブロックごとに細かく再確保すると、WebAssembly の線形メモリが
-/// 拡張を繰り返して増えるため、ある程度の量をまとめて予約する。
-const OUTPUT_RESERVE_CHUNK: usize = 4 * 1024 * 1024;
-
 /// Zstandard フレームのマジックナンバー (RFC 8878 Section 3.1.1)。
 const FRAME_MAGIC: u32 = 0xFD2F_B528;
 /// skippable フレームのマジックナンバー範囲 (RFC 8878 Section 3.1.2)。
@@ -43,6 +38,11 @@ const SKIPPABLE_MAGIC_MIN: u32 = 0x184D_2A50;
 const SKIPPABLE_MAGIC_MAX: u32 = 0x184D_2A5F;
 /// ブロックの最大サイズ (RFC 8878 Section 3.1.1.2.4)。
 const BLOCK_MAX_SIZE: usize = 128 * 1024;
+/// 出力バッファをまとめて確保する単位。
+///
+/// ブロックごとに細かく再確保すると、WebAssembly の線形メモリが
+/// 拡張を繰り返して増えるため、ある程度の量をまとめて予約する。
+const OUTPUT_RESERVE_CHUNK: usize = 4 * 1024 * 1024;
 /// 本デコーダが許容するウィンドウサイズの上限。
 ///
 /// RFC 8878 は Window_Descriptor で最大 2^41 + 7 * 2^38 までを許すが、
@@ -199,6 +199,11 @@ impl SequenceCompressionMode {
     }
 }
 
+enum LiteralsSource {
+    BlockSlice(usize, usize),
+    Scratch(usize),
+}
+
 /// フレームヘッダの解析結果。
 struct FrameHeader {
     /// ウィンドウサイズ (single segment の場合は Frame_Content_Size)
@@ -213,6 +218,340 @@ struct FrameHeader {
     header_len: usize,
 }
 
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy)]
+struct SeqEntry {
+    base: u32,
+    baseline: u16,
+    extra_bits: u8,
+    nb_bits: u8,
+}
+
+const SEQ_TABLE_CAP: usize = 1 << fse::MAX_ACCURACY_LOG;
+const SEQ_TABLE_MASK: usize = SEQ_TABLE_CAP - 1;
+
+const EMPTY_SEQ_ENTRY: SeqEntry = SeqEntry {
+    base: 0,
+    baseline: 0,
+    extra_bits: 0,
+    nb_bits: 0,
+};
+
+#[derive(Clone, Copy)]
+enum SeqKind {
+    LiteralsLength,
+    Offset,
+    MatchLength,
+}
+
+#[inline(always)]
+fn make_seq_entry(
+    kind: SeqKind,
+    symbol: u8,
+    baseline: u32,
+    nb_bits: u8,
+) -> Result<SeqEntry, Error> {
+    let idx = usize::from(symbol);
+    let (base, extra_bits) = match kind {
+        SeqKind::LiteralsLength => {
+            if idx > MAX_LITERALS_LENGTH_CODE {
+                return Err(Error::BadSequencesSection);
+            }
+            (LITERALS_LENGTH_BASE[idx], LITERALS_LENGTH_EXTRA_BITS[idx])
+        }
+        SeqKind::Offset => {
+            if idx > MAX_OFFSET_CODE {
+                return Err(Error::BadSequencesSection);
+            }
+            (1u32 << idx, symbol)
+        }
+        SeqKind::MatchLength => {
+            if idx > MAX_MATCH_LENGTH_CODE {
+                return Err(Error::BadSequencesSection);
+            }
+            (MATCH_LENGTH_BASE[idx], MATCH_LENGTH_EXTRA_BITS[idx])
+        }
+    };
+    Ok(SeqEntry {
+        base,
+        baseline: baseline as u16,
+        extra_bits,
+        nb_bits,
+    })
+}
+
+#[derive(Debug)]
+struct SeqTableBuf {
+    entries: Option<Box<[SeqEntry; SEQ_TABLE_CAP]>>,
+    accuracy_log: u8,
+    valid: bool,
+    is_predefined: bool,
+}
+
+const OFFSET_BASE: [u32; 32] = [
+    1 << 0,
+    1 << 1,
+    1 << 2,
+    1 << 3,
+    1 << 4,
+    1 << 5,
+    1 << 6,
+    1 << 7,
+    1 << 8,
+    1 << 9,
+    1 << 10,
+    1 << 11,
+    1 << 12,
+    1 << 13,
+    1 << 14,
+    1 << 15,
+    1 << 16,
+    1 << 17,
+    1 << 18,
+    1 << 19,
+    1 << 20,
+    1 << 21,
+    1 << 22,
+    1 << 23,
+    1 << 24,
+    1 << 25,
+    1 << 26,
+    1 << 27,
+    1 << 28,
+    1 << 29,
+    1 << 30,
+    1 << 31,
+];
+
+const OFFSET_EXTRA_BITS: [u8; 32] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31,
+];
+
+impl SeqTableBuf {
+    fn new() -> Self {
+        Self {
+            entries: None,
+            accuracy_log: 0,
+            valid: false,
+            is_predefined: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.valid = false;
+        self.is_predefined = false;
+    }
+
+    fn ensure_buf(&mut self) -> &mut [SeqEntry; SEQ_TABLE_CAP] {
+        self.entries
+            .get_or_insert_with(|| Box::new([EMPTY_SEQ_ENTRY; SEQ_TABLE_CAP]))
+    }
+
+    fn load_from_fse(&mut self, table: &FseTable, kind: SeqKind) -> Result<(), Error> {
+        let len = table.entries.len();
+        if len == 0 || len > SEQ_TABLE_CAP {
+            return Err(Error::BadSequencesSection);
+        }
+        let buf = self.ensure_buf();
+        for (i, entry) in table.entries.iter().enumerate() {
+            if entry.baseline as usize + ((1usize << entry.nb_bits) - 1) >= len {
+                return Err(Error::BadSequencesSection);
+            }
+            buf[i] = make_seq_entry(kind, entry.symbol, entry.baseline, entry.nb_bits)?;
+        }
+        self.accuracy_log = table.accuracy_log;
+        self.valid = true;
+        self.is_predefined = false;
+        Ok(())
+    }
+
+    fn build_from_probs(
+        &mut self,
+        probabilities: &[i16],
+        accuracy_log: u8,
+        kind: SeqKind,
+    ) -> Result<(), Error> {
+        if !(fse::MIN_ACCURACY_LOG..=fse::MAX_ACCURACY_LOG).contains(&accuracy_log) {
+            return Err(Error::BadFseTable);
+        }
+        let table_size = 1usize << accuracy_log;
+        let (bases, extras, max_code): (&[u32], &[u8], usize) = match kind {
+            SeqKind::LiteralsLength => (
+                &LITERALS_LENGTH_BASE,
+                &LITERALS_LENGTH_EXTRA_BITS,
+                MAX_LITERALS_LENGTH_CODE,
+            ),
+            SeqKind::Offset => (&OFFSET_BASE, &OFFSET_EXTRA_BITS, MAX_OFFSET_CODE),
+            SeqKind::MatchLength => (
+                &MATCH_LENGTH_BASE,
+                &MATCH_LENGTH_EXTRA_BITS,
+                MAX_MATCH_LENGTH_CODE,
+            ),
+        };
+        if probabilities.len() > 64 {
+            return Err(Error::BadFseTable);
+        }
+        let mut total: i32 = 0;
+        let mut nonzero = 0usize;
+        let mut lowprob_count = 0usize;
+        for (sym, &p) in probabilities.iter().enumerate() {
+            if p == -1 {
+                if sym > max_code {
+                    return Err(Error::BadSequencesSection);
+                }
+                total += 1;
+                nonzero += 1;
+                lowprob_count += 1;
+            } else if p > 0 {
+                if sym > max_code {
+                    return Err(Error::BadSequencesSection);
+                }
+                total += i32::from(p);
+                nonzero += 1;
+            } else if p < -1 {
+                return Err(Error::BadFseTable);
+            }
+        }
+        if total != table_size as i32 || nonzero < 2 {
+            return Err(Error::BadFseTable);
+        }
+        let mut symbols_at = [0u8; SEQ_TABLE_CAP];
+        let mut symbol_next = [0u32; 64];
+        let boundary = table_size - lowprob_count;
+        let mut next_reserved = table_size;
+        for (symbol, &p) in probabilities.iter().enumerate() {
+            if p == -1 {
+                next_reserved -= 1;
+                symbols_at[next_reserved] = symbol as u8;
+                symbol_next[symbol] = 1;
+            } else if p > 0 {
+                symbol_next[symbol] = u32::from(p as u16);
+            }
+        }
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mask = table_size - 1;
+        let mut position = 0usize;
+        if lowprob_count == 0 {
+            for (symbol, &p) in probabilities.iter().enumerate() {
+                let s = symbol as u8;
+                for _ in 0..p.max(0) {
+                    symbols_at[position] = s;
+                    position = (position + step) & mask;
+                }
+            }
+        } else {
+            for (symbol, &p) in probabilities.iter().enumerate() {
+                let s = symbol as u8;
+                for _ in 0..p.max(0) {
+                    symbols_at[position] = s;
+                    loop {
+                        position = (position + step) & mask;
+                        if position < boundary {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let buf = self.ensure_buf();
+        let log_u32 = u32::from(accuracy_log);
+        let ts_u32 = table_size as u32;
+        for (dst, &symbol) in buf[..table_size]
+            .iter_mut()
+            .zip(symbols_at[..table_size].iter())
+        {
+            let sym_idx = usize::from(symbol);
+            let next = symbol_next[sym_idx & 63];
+            symbol_next[sym_idx & 63] = next + 1;
+            let highbit = 31 - next.leading_zeros();
+            let nb_bits = log_u32 - highbit;
+            let baseline = (next << nb_bits) - ts_u32;
+            *dst = SeqEntry {
+                base: bases[sym_idx],
+                baseline: baseline as u16,
+                extra_bits: extras[sym_idx],
+                nb_bits: nb_bits as u8,
+            };
+        }
+        self.accuracy_log = accuracy_log;
+        self.valid = true;
+        Ok(())
+    }
+
+    /// シーケンス用 FSE テーブルを構築 (または既存のものを再利用) する。
+    ///
+    /// `cursor` はテーブル記述の読み出し位置で、消費したぶん進める。
+    fn prepare(
+        &mut self,
+        mode: SequenceCompressionMode,
+        cursor: &mut usize,
+        section: &[u8],
+        spec: &SequenceTableSpec,
+        kind: SeqKind,
+    ) -> Result<(), Error> {
+        match mode {
+            SequenceCompressionMode::Predefined => {
+                if !self.valid || !self.is_predefined {
+                    self.build_from_probs(
+                        spec.default_distribution,
+                        spec.default_accuracy_log,
+                        kind,
+                    )?;
+                    self.is_predefined = true;
+                }
+                Ok(())
+            }
+            SequenceCompressionMode::Rle => {
+                if *cursor >= section.len() {
+                    return Err(Error::UnexpectedEof);
+                }
+                let symbol = section[*cursor];
+                *cursor += 1;
+                if usize::from(symbol) > spec.max_code {
+                    return Err(Error::BadSequencesSection);
+                }
+                let entry = make_seq_entry(kind, symbol, 0, 0)?;
+                let buf = self.ensure_buf();
+                buf[0] = entry;
+                self.accuracy_log = 0;
+                self.valid = true;
+                self.is_predefined = false;
+                Ok(())
+            }
+            SequenceCompressionMode::FseCompressed => {
+                let mut probs = [0i16; 64];
+                let (len, accuracy_log, consumed) = fse::parse_normalized_counts_into(
+                    &section[*cursor..],
+                    spec.max_code,
+                    spec.max_accuracy_log,
+                    &mut probs,
+                )?;
+                *cursor += consumed;
+                self.build_from_probs(&probs[..len], accuracy_log, kind)?;
+                self.is_predefined = false;
+                Ok(())
+            }
+            SequenceCompressionMode::Repeat => {
+                if !self.valid {
+                    return Err(Error::BadSequencesSection);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn entries(&self) -> &[SeqEntry; SEQ_TABLE_CAP] {
+        self.entries.as_deref().expect("validated sequence table")
+    }
+}
+
+#[inline(always)]
+fn extract_top(bits: u64, nb: u32) -> u64 {
+    (bits >> 1) >> (63 - nb)
+}
+
 /// Zstandard データの復号器。
 ///
 /// 内部のスクラッチバッファを使い回すため、繰り返し復号する場合は
@@ -224,8 +563,6 @@ struct FrameHeader {
 /// 悪意のある入力が過大なメモリを要求することを防ぐために使う。
 #[derive(Debug)]
 pub struct Decoder {
-    /// 1 ブロック分の展開結果を一時的に受けるバッファ
-    /// (ブロックの展開サイズは Block_Maximum_Size = 最大 128 KB に収まる)
     /// リテラル用スクラッチバッファ (ブロックごとに再利用)
     literals: Vec<u8>,
     /// 許容するウィンドウサイズの上限
@@ -235,9 +572,9 @@ pub struct Decoder {
     /// Treeless モードで再利用する Huffman テーブル (フレームごとにリセット)
     huffman_table: Option<HuffmanTable>,
     /// Repeat モードで再利用する FSE テーブル (nb_sequences > 0 のブロック更新)
-    prev_literals_length_table: Option<FseTable>,
-    prev_offset_table: Option<FseTable>,
-    prev_match_length_table: Option<FseTable>,
+    ll_table: SeqTableBuf,
+    of_table: SeqTableBuf,
+    ml_table: SeqTableBuf,
     /// 直近使用オフセット (Repeated_Offset1 / 2 / 3)
     repeat_offsets: [u64; 3],
 }
@@ -248,17 +585,6 @@ impl Default for Decoder {
     }
 }
 
-/// 容量が確保済みの `output` の末尾へバイト列をコピーする。
-///
-/// 呼び出し側は `output.capacity() - output.len() >= src.len()` を
-/// 保証しなければならない。ブロックサイズ上限分を先に確保するため、
-/// 復号中は再確保が起きない。
-#[inline]
-fn append_slice_reserved(output: &mut Vec<u8>, src: &[u8]) {
-    debug_assert!(output.len() + src.len() <= output.capacity());
-    output.extend_from_slice(src);
-}
-
 impl Decoder {
     /// 復号器を作る。
     pub fn new() -> Self {
@@ -267,9 +593,9 @@ impl Decoder {
             max_window_size: MAX_WINDOW_SIZE,
             window_size: 0,
             huffman_table: None,
-            prev_literals_length_table: None,
-            prev_offset_table: None,
-            prev_match_length_table: None,
+            ll_table: SeqTableBuf::new(),
+            of_table: SeqTableBuf::new(),
+            ml_table: SeqTableBuf::new(),
             repeat_offsets: [1, 4, 8],
         }
     }
@@ -427,21 +753,34 @@ impl Decoder {
         // 辞書が無ければ RFC 8878 Section 3.1.1.5 の既定値 {1, 4, 8}
         if let Some(dictionary) = dictionary {
             self.huffman_table = dictionary.huffman_table().cloned();
-            self.prev_literals_length_table = dictionary.literals_length_table().cloned();
-            self.prev_offset_table = dictionary.offset_table().cloned();
-            self.prev_match_length_table = dictionary.match_length_table().cloned();
+            if let Some(t) = dictionary.literals_length_table() {
+                self.ll_table.load_from_fse(t, SeqKind::LiteralsLength)?;
+            } else {
+                self.ll_table.reset();
+            }
+            if let Some(t) = dictionary.offset_table() {
+                self.of_table.load_from_fse(t, SeqKind::Offset)?;
+            } else {
+                self.of_table.reset();
+            }
+            if let Some(t) = dictionary.match_length_table() {
+                self.ml_table.load_from_fse(t, SeqKind::MatchLength)?;
+            } else {
+                self.ml_table.reset();
+            }
             self.repeat_offsets = dictionary.repeat_offsets();
         } else {
             self.huffman_table = None;
-            self.prev_literals_length_table = None;
-            self.prev_offset_table = None;
-            self.prev_match_length_table = None;
+            self.ll_table.reset();
+            self.of_table.reset();
+            self.ml_table.reset();
             self.repeat_offsets = [1, 4, 8];
         }
 
         let mut cursor = header.header_len;
         let mut decoded_size: u64 = 0;
         let block_max = block_maximum_size(&header);
+        let mut logical_len = output.len();
         loop {
             if input.len() < cursor + 3 {
                 return Err(Error::UnexpectedEof);
@@ -464,23 +803,45 @@ impl Decoder {
 
             // ブロックは output へ直接展開する。上限とブロックサイズは
             // バイトを追記する前に確かめる。
-            let block_start = output.len();
+            let block_start = logical_len;
+            let remaining_limit = max_output_size.saturating_sub(logical_len - start);
             // ブロックの最大展開サイズはプロトコル上の定数なので、
             // 入力由来のサイズを信頼せずに一定量ずつ確保する。
             // reserve_exact で倍々成長を避け、ピークメモリを抑える。
             // ブロックサイズが 0 のフレーム (空の内容など) では確保しない。
-            if block_max > 0 && output.capacity() - output.len() < block_max {
-                output.reserve_exact(OUTPUT_RESERVE_CHUNK.max(block_max));
+            if block_max > 0 {
+                let slack = if matches!(block_type, BlockType::Compressed) {
+                    32
+                } else {
+                    0
+                };
+                let max_vec_bytes = isize::MAX as usize;
+                let min_needed = block_max.min(remaining_limit).saturating_add(slack);
+                if output.capacity().saturating_sub(logical_len) < min_needed {
+                    let reserve_span = OUTPUT_RESERVE_CHUNK
+                        .max(block_max.saturating_add(slack))
+                        .min(remaining_limit.saturating_add(slack));
+                    let target_cap = logical_len.saturating_add(reserve_span).min(max_vec_bytes);
+                    if output.capacity() < target_cap {
+                        output.reserve_exact(target_cap - output.len());
+                    }
+                }
             }
             match block_type {
                 BlockType::Raw => {
                     if input.len() < cursor + block_size {
                         return Err(Error::UnexpectedEof);
                     }
-                    if output.len() - start + block_size > max_output_size {
+                    if logical_len - start + block_size > max_output_size {
                         return Err(Error::OutputTooLarge);
                     }
-                    output.extend_from_slice(&input[cursor..cursor + block_size]);
+                    let next_len = logical_len + block_size;
+                    if output.len() < next_len {
+                        output.resize(next_len, 0);
+                    }
+                    output[logical_len..next_len]
+                        .copy_from_slice(&input[cursor..cursor + block_size]);
+                    logical_len = next_len;
                     cursor += block_size;
                 }
                 BlockType::Rle => {
@@ -489,13 +850,15 @@ impl Decoder {
                     }
                     let byte = input[cursor];
                     cursor += 1;
-                    if output.len() - start + block_size > max_output_size {
+                    if logical_len - start + block_size > max_output_size {
                         return Err(Error::OutputTooLarge);
                     }
-                    // ブロックサイズは 128 KB 以下なので、1 バイトずつ追記する
-                    for _ in 0..block_size {
-                        output.push(byte);
+                    let next_len = logical_len + block_size;
+                    if output.len() < next_len {
+                        output.resize(next_len, 0);
                     }
+                    output[logical_len..next_len].fill(byte);
+                    logical_len = next_len;
                 }
                 BlockType::Compressed => {
                     if input.len() < cursor + block_size {
@@ -513,11 +876,12 @@ impl Decoder {
                         max_output_size,
                         block_max,
                         output,
+                        &mut logical_len,
                         dictionary,
                     )?;
                 }
             }
-            let block_decoded = output.len() - block_start;
+            let block_decoded = logical_len - block_start;
             if block_decoded > block_max {
                 return Err(Error::BadBlockHeader);
             }
@@ -526,6 +890,7 @@ impl Decoder {
                 break;
             }
         }
+        output.truncate(logical_len);
 
         // チェックサム検証 (RFC 8878 Section 3.1.1)
         if header.has_checksum {
@@ -820,33 +1185,56 @@ impl Decoder {
         max_output_size: usize,
         block_max: usize,
         output: &mut Vec<u8>,
+        logical_len: &mut usize,
         dictionary: Option<&Dictionary>,
     ) -> Result<(), Error> {
         // リテラルセクション (RFC 8878 Section 3.1.1.3.1)
-        let literals_section_size = self.decode_literals(block, block_max)?;
-        let literals = core::mem::take(&mut self.literals);
+        let (literals_section_size, literals_source) = self.decode_literals(block, block_max)?;
         // 可視範囲はこのブロックの開始時点で固定する
         // (v1.6.0 はブロックの途中で辞書を窓から外さない)
         let dictionary_content =
             visible_dictionary_content(dictionary, decoded_before, self.window_size);
-        let result = self.decode_sequences(
-            &block[literals_section_size..],
-            &literals,
-            output,
-            frame_start,
-            block_start,
-            start,
-            max_output_size,
-            block_max,
-            dictionary_content,
-        );
-        self.literals = literals;
-        result
+        match literals_source {
+            LiteralsSource::BlockSlice(lit_start, lit_end) => self.decode_sequences(
+                &block[literals_section_size..],
+                &block[lit_start..lit_end],
+                output,
+                logical_len,
+                frame_start,
+                block_start,
+                start,
+                max_output_size,
+                block_max,
+                dictionary_content,
+            ),
+            LiteralsSource::Scratch(lit_len) => {
+                let literals = core::mem::take(&mut self.literals);
+                let result = self.decode_sequences(
+                    &block[literals_section_size..],
+                    &literals[..lit_len],
+                    output,
+                    logical_len,
+                    frame_start,
+                    block_start,
+                    start,
+                    max_output_size,
+                    block_max,
+                    dictionary_content,
+                );
+                self.literals = literals;
+                result
+            }
+        }
     }
 
-    /// リテラルセクションを復号して `self.literals` に格納する。
-    /// リテラルセクション全体のバイト数を返す。
-    fn decode_literals(&mut self, block: &[u8], block_max: usize) -> Result<usize, Error> {
+    /// リテラルセクションを復号し、リテラルセクション全体のバイト数と参照元を返す。
+    ///
+    /// Raw ブロックはコピーせず `block` 内の範囲を返し、それ以外は `self.literals` に格納する。
+    fn decode_literals(
+        &mut self,
+        block: &[u8],
+        block_max: usize,
+    ) -> Result<(usize, LiteralsSource), Error> {
         if block.is_empty() {
             return Err(Error::UnexpectedEof);
         }
@@ -854,15 +1242,12 @@ impl Decoder {
         let block_type = LiteralsBlockType::from_value(u32::from(first & 3))?;
         let size_format = (first >> 2) & 3;
 
-        self.literals.clear();
         match block_type {
             LiteralsBlockType::Raw | LiteralsBlockType::Rle => {
                 // Size_Format は 1-2 ビット (RFC 8878 Section 3.1.1.3.1.1)
                 let (regenerated_size, header_len) = match size_format {
-                    0 | 2 => {
-                        // 1 バイト形式: 下位 5 ビット
-                        (usize::from(first >> 3), 1)
-                    }
+                    // 1 バイト形式: 下位 5 ビット
+                    0 | 2 => (usize::from(first >> 3), 1),
                     1 => {
                         if block.len() < 2 {
                             return Err(Error::UnexpectedEof);
@@ -889,22 +1274,24 @@ impl Decoder {
                         if block.len() < header_len + regenerated_size {
                             return Err(Error::UnexpectedEof);
                         }
-                        self.literals
-                            .extend_from_slice(&block[header_len..header_len + regenerated_size]);
                         // Raw のセクション内容は Regenerated_Size バイト
-                        Ok(header_len + regenerated_size)
+                        Ok((
+                            header_len + regenerated_size,
+                            LiteralsSource::BlockSlice(header_len, header_len + regenerated_size),
+                        ))
                     }
                     LiteralsBlockType::Rle => {
                         if block.len() < header_len + 1 {
                             return Err(Error::UnexpectedEof);
                         }
                         let byte = block[header_len];
-                        for _ in 0..regenerated_size {
-                            self.literals.push(byte);
+                        if self.literals.len() < regenerated_size {
+                            self.literals.resize(regenerated_size, 0);
                         }
+                        self.literals[..regenerated_size].fill(byte);
                         // RLE のセクション内容は 1 バイト
                         // (RFC 8878 Section 3.1.1.3.1.3)
-                        Ok(header_len + 1)
+                        Ok((header_len + 1, LiteralsSource::Scratch(regenerated_size)))
                     }
                     _ => unreachable!("block_type is Raw or Rle"),
                 }
@@ -936,24 +1323,30 @@ impl Decoder {
                 let region = &block[header_len..header_len + compressed_size];
 
                 // Huffman テーブルの取得 (Compressed は新規、Treeless は再利用)
-                let (table, streams): (HuffmanTable, &[u8]) = match block_type {
+                let streams: &[u8] = match block_type {
                     LiteralsBlockType::Compressed => {
-                        let parsed = huffman::parse_tree_description(region)?;
-                        let table = parsed.table;
                         // 次ブロック以降の Treeless モード用に保持する
-                        self.huffman_table = Some(table.clone());
-                        let streams = &region[parsed.consumed_bytes..];
-                        (table, streams)
+                        let consumed =
+                            huffman::parse_tree_description_into(region, &mut self.huffman_table)?;
+                        &region[consumed..]
                     }
                     LiteralsBlockType::Treeless => {
-                        let table = self
-                            .huffman_table
-                            .clone()
-                            .ok_or(Error::BadLiteralsSection)?;
-                        (table, region)
+                        if self.huffman_table.is_none() {
+                            return Err(Error::BadLiteralsSection);
+                        }
+                        region
                     }
                     _ => unreachable!("block_type is Compressed or Treeless"),
                 };
+                let table = self
+                    .huffman_table
+                    .as_mut()
+                    .ok_or(Error::BadLiteralsSection)?;
+
+                if self.literals.len() < regenerated_size {
+                    self.literals.resize(regenerated_size, 0);
+                }
+                let out = &mut self.literals[..regenerated_size];
 
                 // 1 ストリームまたは 4 ストリームの復号
                 // (RFC 8878 Section 3.1.1.3.1.6)
@@ -984,7 +1377,6 @@ impl Decoder {
                     if chunk * 3 > regenerated_size {
                         return Err(Error::BadLiteralsSection);
                     }
-                    let last_chunk = regenerated_size - chunk * 3;
                     let mut cursor = 6;
                     let stream1_bytes = &streams[cursor..cursor + stream1];
                     cursor += stream1;
@@ -993,49 +1385,26 @@ impl Decoder {
                     let stream3_bytes = &streams[cursor..cursor + stream3];
                     cursor += stream3;
                     let stream4_bytes = &streams[cursor..cursor + stream4];
-                    let reader1 = BackwardBitReader::new(stream1_bytes)?;
-                    let reader2 = BackwardBitReader::new(stream2_bytes)?;
-                    let reader3 = BackwardBitReader::new(stream3_bytes)?;
-                    let reader4 = BackwardBitReader::new(stream4_bytes)?;
-                    // 4 ストリームの出力先を確保する。全バイトを復号して
-                    // 書き込むため、既存の内容は問題にならない。末尾の 4 バイトは
-                    // ストリームごとの 4 バイト書き込み用の余白である。
-                    self.literals.resize(regenerated_size + 4, 0);
-                    let counts = [chunk, chunk, chunk, last_chunk];
-                    let bases = [0usize, chunk, 2 * chunk, 3 * chunk];
-                    let mut readers = [reader1, reader2, reader3, reader4];
-                    let mut positions = [0usize; 4];
-                    loop {
-                        let mut progressed = false;
-                        for stream in 0..4 {
-                            let remaining = counts[stream] - positions[stream];
-                            if remaining == 0 {
-                                continue;
-                            }
-                            progressed = true;
-                            let start = bases[stream] + positions[stream];
-                            let written = table.decode_up_to_four(
-                                &mut readers[stream],
-                                &mut self.literals[start..start + 4],
-                                remaining,
-                            );
-                            positions[stream] += written;
-                        }
-                        if !progressed {
-                            break;
-                        }
-                    }
-                    for reader in &readers {
-                        if !reader.fully_consumed() || reader.overflowed() {
-                            return Err(Error::IncompleteBitstream);
-                        }
-                    }
-                    self.literals.truncate(regenerated_size);
+                    let mut reader1 = BackwardBitReader::new(stream1_bytes)?;
+                    let mut reader2 = BackwardBitReader::new(stream2_bytes)?;
+                    let mut reader3 = BackwardBitReader::new(stream3_bytes)?;
+                    let mut reader4 = BackwardBitReader::new(stream4_bytes)?;
+                    table.decode_four_streams(
+                        &mut reader1,
+                        &mut reader2,
+                        &mut reader3,
+                        &mut reader4,
+                        out,
+                        chunk,
+                    )?;
                 } else {
                     let mut reader = BackwardBitReader::new(streams)?;
-                    table.decode_stream(&mut reader, regenerated_size, &mut self.literals)?;
+                    table.decode_stream_into(&mut reader, out)?;
                 }
-                Ok(header_len + compressed_size)
+                Ok((
+                    header_len + compressed_size,
+                    LiteralsSource::Scratch(regenerated_size),
+                ))
             }
         }
     }
@@ -1051,6 +1420,7 @@ impl Decoder {
         section: &[u8],
         literals: &[u8],
         output: &mut Vec<u8>,
+        logical_len: &mut usize,
         frame_start: usize,
         block_start: usize,
         start: usize,
@@ -1063,21 +1433,7 @@ impl Decoder {
         }
         // Number_of_Sequences (1-3 バイトの可変長)
         let byte0 = section[0];
-        let (nb_sequences, header_len) = if byte0 == 0 {
-            // シーケンス無し: リテラルがそのまま出力になる。
-            // FSE テーブルは更新しない (RFC 8878 Section 3.1.1.3.2.1)
-            if section.len() != 1 {
-                return Err(Error::BadSequencesSection);
-            }
-            if output.len() - start + literals.len() > max_output_size {
-                return Err(Error::OutputTooLarge);
-            }
-            if output.len() - block_start + literals.len() > block_max {
-                return Err(Error::BadBlockHeader);
-            }
-            append_slice_reserved(output, literals);
-            return Ok(());
-        } else if byte0 < 128 {
+        let (nb_sequences, header_len) = if byte0 < 128 {
             (usize::from(byte0), 1)
         } else if byte0 < 255 {
             if section.len() < 2 {
@@ -1093,6 +1449,29 @@ impl Decoder {
                 3,
             )
         };
+        if nb_sequences == 0 {
+            // シーケンス無し: リテラルがそのまま出力になる。
+            // FSE テーブルは更新しない (RFC 8878 Section 3.1.1.3.2.1)
+            if section.len() != header_len {
+                return Err(Error::BadSequencesSection);
+            }
+            if *logical_len - start + literals.len() > max_output_size {
+                return Err(Error::OutputTooLarge);
+            }
+            if *logical_len - block_start + literals.len() > block_max {
+                return Err(Error::BadBlockHeader);
+            }
+            let next_len = (*logical_len)
+                .checked_add(literals.len())
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or(Error::OutputTooLarge)?;
+            if output.len() < next_len {
+                output.resize(next_len, 0);
+            }
+            output[*logical_len..next_len].copy_from_slice(literals);
+            *logical_len = next_len;
+            return Ok(());
+        }
 
         // Symbol_Compression_Modes
         if section.len() < header_len + 1 {
@@ -1109,43 +1488,40 @@ impl Decoder {
 
         // テーブルは LL → OF → ML の順で並ぶ (RFC 8878 Section 3.1.1.3.2)
         let mut cursor = header_len + 1;
-        let ll_table = self.build_sequence_table(
+        self.ll_table.prepare(
             ll_mode,
             &mut cursor,
             section,
             &LITERALS_LENGTH_TABLE_SPEC,
-            self.prev_literals_length_table.as_ref(),
+            SeqKind::LiteralsLength,
         )?;
-        let of_table = self.build_sequence_table(
+        self.of_table.prepare(
             of_mode,
             &mut cursor,
             section,
             &OFFSET_TABLE_SPEC,
-            self.prev_offset_table.as_ref(),
+            SeqKind::Offset,
         )?;
-        let ml_table = self.build_sequence_table(
+        self.ml_table.prepare(
             ml_mode,
             &mut cursor,
             section,
             &MATCH_LENGTH_TABLE_SPEC,
-            self.prev_match_length_table.as_ref(),
+            SeqKind::MatchLength,
         )?;
 
         // 後続のビットストリームを復号する
         let bitstream = &section[cursor..];
         let mut reader = BackwardBitReader::new(bitstream)?;
 
+        let ll_entries = self.ll_table.entries();
+        let of_entries = self.of_table.entries();
+        let ml_entries = self.ml_table.entries();
         // 初期 state は LL → OF → ML の順で読む
         // (RFC 8878 Section 3.1.1.3.2.1.2)
-        let mut ll_state = reader.read_bits(u32::from(ll_table.accuracy_log)) as usize;
-        let mut of_state = reader.read_bits(u32::from(of_table.accuracy_log)) as usize;
-        let mut ml_state = reader.read_bits(u32::from(ml_table.accuracy_log)) as usize;
-        if ll_state >= ll_table.entries.len()
-            || of_state >= of_table.entries.len()
-            || ml_state >= ml_table.entries.len()
-        {
-            return Err(Error::BadSequencesSection);
-        }
+        let mut ll_state = reader.read_bits(u32::from(self.ll_table.accuracy_log)) as usize;
+        let mut of_state = reader.read_bits(u32::from(self.of_table.accuracy_log)) as usize;
+        let mut ml_state = reader.read_bits(u32::from(self.ml_table.accuracy_log)) as usize;
 
         // シーケンス実行。リテラル消費位置を管理する。
         // 追記上限は max_output_size とブロック上限の厳しい方で、
@@ -1153,190 +1529,438 @@ impl Decoder {
         let append_limit = start
             .saturating_add(max_output_size)
             .min(block_start.saturating_add(block_max));
+        let window_size = self.window_size;
+        let mut rep0 = self.repeat_offsets[0];
+        let mut rep1 = self.repeat_offsets[1];
+        let mut rep2 = self.repeat_offsets[2];
         let mut literals_cursor = 0usize;
-        for index in 0..nb_sequences {
-            let is_last = index + 1 == nb_sequences;
-            // 状態の更新で同じエントリを引き直さないよう、先に読み出す
-            let ll_entry = ll_table.entry_unchecked(ll_state);
-            let of_entry = of_table.entry_unchecked(of_state);
-            let ml_entry = ml_table.entry_unchecked(ml_state);
-            let ll_code = ll_entry.symbol;
-            let of_code = of_entry.symbol;
-            let ml_code = ml_entry.symbol;
-            if usize::from(ll_code) > MAX_LITERALS_LENGTH_CODE
-                || usize::from(of_code) > MAX_OFFSET_CODE
-                || usize::from(ml_code) > MAX_MATCH_LENGTH_CODE
+        let mut out_pos = *logical_len;
+        let target_len = append_limit;
+        let needed_len = target_len
+            .checked_add(32)
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(Error::OutputTooLarge)?;
+        if output.len() < needed_len {
+            output.resize(needed_len, 0);
+        }
+        let buf = &mut output[..needed_len];
+
+        let (bs_data, mut bs_len, mut bs_cont, mut bs_bc) = reader.raw_parts();
+        let win_u32 = window_size.min(u32::MAX as u64) as u32;
+
+        let mut remaining = nb_sequences - 1;
+        while remaining > 0 {
+            if rep0 <= u32::MAX as u64
+                && rep1 <= u32::MAX as u64
+                && rep2 <= u32::MAX as u64
+                && out_pos <= target_len
             {
-                return Err(Error::BadSequencesSection);
+                let mut r0 = rep0 as u32;
+                let mut r1 = rep1 as u32;
+                let mut r2 = rep2 as u32;
+                let mut bs = &bs_data[..bs_len];
+                let mut lits = &literals[literals_cursor..];
+                while remaining > 0 {
+                    let ll_entry = ll_entries[ll_state & SEQ_TABLE_MASK];
+                    let of_entry = of_entries[of_state & SEQ_TABLE_MASK];
+                    let ml_entry = ml_entries[ml_state & SEQ_TABLE_MASK];
+                    let of_extra_nb = u32::from(of_entry.extra_bits);
+                    let ml_extra_nb = u32::from(ml_entry.extra_bits);
+                    let ll_extra_nb = u32::from(ll_entry.extra_bits);
+                    let ll_state_nb = u32::from(ll_entry.nb_bits);
+                    let ml_state_nb = u32::from(ml_entry.nb_bits);
+                    let of_state_nb = u32::from(of_entry.nb_bits);
+                    let e0 = of_extra_nb;
+                    let e1 = e0 + ml_extra_nb;
+                    let e2 = e1 + ll_extra_nb;
+                    let e3 = e2 + ll_state_nb;
+                    let e4 = e3 + ml_state_nb;
+                    let combined_nb = e4 + of_state_nb;
+                    if combined_nb > 56 || bs.len() < 16 {
+                        break;
+                    }
+                    let bits = bs_cont << bs_bc;
+                    let of_extra =
+                        (bits.wrapping_shr(64 - e0) as u32) & ((1u32 << of_extra_nb) - 1);
+                    let ml_extra =
+                        (bits.wrapping_shr(64 - e1) as u32) & ((1u32 << ml_extra_nb) - 1);
+                    let ll_extra =
+                        (bits.wrapping_shr(64 - e2) as u32) & ((1u32 << ll_extra_nb) - 1);
+                    let ll_bits = ((bits.wrapping_shr(64 - e3) as u32)
+                        & ((1u32 << ll_state_nb) - 1)) as usize;
+                    let ml_bits = ((bits.wrapping_shr(64 - e4) as u32)
+                        & ((1u32 << ml_state_nb) - 1)) as usize;
+                    let of_bits = ((bits.wrapping_shr(64 - combined_nb) as u32)
+                        & ((1u32 << of_state_nb) - 1)) as usize;
+                    let offset_value = of_entry.base + of_extra;
+                    let match_length = (ml_entry.base + ml_extra) as usize;
+                    let literals_length = (ll_entry.base + ll_extra) as usize;
+                    if literals_length > 16
+                        || lits.len() < 16
+                        || literals_length + match_length > target_len - out_pos
+                    {
+                        break;
+                    }
+                    let (offset, n1, n2) = if offset_value > 3 {
+                        (offset_value - 3, r0, r1)
+                    } else {
+                        match offset_value + u32::from(literals_length == 0) {
+                            1 => (r0, r1, r2),
+                            2 => (r1, r0, r2),
+                            3 => (r2, r0, r1),
+                            _ => (r0.wrapping_sub(1), r0, r1),
+                        }
+                    };
+                    let lit_end = out_pos + literals_length;
+                    let max_off = (lit_end - frame_start).min(win_u32 as usize);
+                    if offset < 16 || (offset as usize) > max_off {
+                        break;
+                    }
+                    let next = bs_bc + combined_nb;
+                    let step = ((next >> 3) as usize) & 7;
+                    bs = &bs[..bs.len() - step];
+                    bs_bc = next & 7;
+                    bs_cont = u64::from_le_bytes(bs[bs.len() - 8..].try_into().expect("8 bytes"));
+                    ll_state = usize::from(ll_entry.baseline) + ll_bits;
+                    ml_state = usize::from(ml_entry.baseline) + ml_bits;
+                    of_state = usize::from(of_entry.baseline) + of_bits;
+                    r0 = offset;
+                    r1 = n1;
+                    r2 = n2;
+                    let c: [u8; 16] = lits[..16].try_into().expect("16 bytes");
+                    buf[out_pos..out_pos + 16].copy_from_slice(&c);
+                    lits = &lits[literals_length..];
+                    out_pos = lit_end;
+                    let off = offset as usize;
+                    let mut src = out_pos - off;
+                    let mut dst = out_pos;
+                    let end = out_pos + match_length;
+                    buf.copy_within(src..src + 16, dst);
+                    if match_length > 16 {
+                        src += 16;
+                        dst += 16;
+                        while dst < end {
+                            buf.copy_within(src..src + 16, dst);
+                            src += 16;
+                            dst += 16;
+                        }
+                    }
+                    out_pos = end;
+                    remaining -= 1;
+                }
+                bs_len = bs.len();
+                literals_cursor = literals.len() - lits.len();
+                rep0 = u64::from(r0);
+                rep1 = u64::from(r1);
+                rep2 = u64::from(r2);
             }
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            // 状態の更新で同じエントリを引き直さないよう、先に読み出す
+            let ll_entry = ll_entries[ll_state & SEQ_TABLE_MASK];
+            let of_entry = of_entries[of_state & SEQ_TABLE_MASK];
+            let ml_entry = ml_entries[ml_state & SEQ_TABLE_MASK];
 
             // 追加ビットは offset → ML → LL の順で読む
             // (RFC 8878 Section 3.1.1.3.2.1.2)
-            let of_code_u = usize::from(of_code);
-            let ml_code_u = usize::from(ml_code);
-            let ll_code_u = usize::from(ll_code);
-            let of_extra_nb = u32::from(of_code);
-            let ml_extra_nb = u32::from(MATCH_LENGTH_EXTRA_BITS[ml_code_u]);
-            let ll_extra_nb = u32::from(LITERALS_LENGTH_EXTRA_BITS[ll_code_u]);
-            let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
-            // 最大値は 31 + 16 + 16 で 64 未満になる
-            debug_assert!(total_extra_nb <= 64, "extra bits must fit in a read");
+            let of_extra_nb = u32::from(of_entry.extra_bits);
+            let ml_extra_nb = u32::from(ml_entry.extra_bits);
+            let ll_extra_nb = u32::from(ll_entry.extra_bits);
+            let ll_state_nb = u32::from(ll_entry.nb_bits);
+            let ml_state_nb = u32::from(ml_entry.nb_bits);
+            let of_state_nb = u32::from(of_entry.nb_bits);
+            let e0 = of_extra_nb;
+            let e1 = e0 + ml_extra_nb;
+            let e2 = e1 + ll_extra_nb;
+            let e3 = e2 + ll_state_nb;
+            let e4 = e3 + ml_state_nb;
+            let combined_nb = e4 + of_state_nb;
+
             // state 更新ビットは追加ビットの直後に続く。両方を 1 回の
             // 先読みに収められる場合は、まとめて取り出して 1 回で消費する。
-            let ll_state_nb = if is_last {
-                0
+            let (of_extra, ml_extra, ll_extra, ll_bits, ml_bits, of_bits) = if combined_nb <= 56
+                && bs_len >= 16
+            {
+                let bits = bs_cont << bs_bc;
+                let of_extra = bits.wrapping_shr(64 - e0) & ((1u64 << of_extra_nb) - 1);
+                let ml_extra = bits.wrapping_shr(64 - e1) & ((1u64 << ml_extra_nb) - 1);
+                let ll_extra = bits.wrapping_shr(64 - e2) & ((1u64 << ll_extra_nb) - 1);
+                let ll_bits = bits.wrapping_shr(64 - e3) & ((1u64 << ll_state_nb) - 1);
+                let ml_bits = bits.wrapping_shr(64 - e4) & ((1u64 << ml_state_nb) - 1);
+                let of_bits = bits.wrapping_shr(64 - combined_nb) & ((1u64 << of_state_nb) - 1);
+                let next = bs_bc + combined_nb;
+                bs_len -= ((next >> 3) as usize) & 7;
+                bs_bc = next & 7;
+                bs_cont =
+                    u64::from_le_bytes(bs_data[bs_len - 8..bs_len].try_into().expect("8 bytes"));
+                (of_extra, ml_extra, ll_extra, ll_bits, ml_bits, of_bits)
             } else {
-                u32::from(ll_entry.nb_bits)
-            };
-            let ml_state_nb = if is_last {
-                0
-            } else {
-                u32::from(ml_entry.nb_bits)
-            };
-            let of_state_nb = if is_last {
-                0
-            } else {
-                u32::from(of_entry.nb_bits)
-            };
-            let total_state_nb = ll_state_nb + ml_state_nb + of_state_nb;
-            let combined_nb = total_extra_nb + total_state_nb;
-            let (of_extra, ml_extra, ll_extra, state_bits) = if combined_nb <= 64 {
-                let bits = reader.peek_left_aligned(combined_nb);
-                let of_extra = if of_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb)) & ((1u64 << of_extra_nb) - 1)
-                };
-                let ml_extra = if ml_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb - ml_extra_nb)) & ((1u64 << ml_extra_nb) - 1)
-                };
-                let ll_extra = if ll_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb)) & ((1u64 << ll_extra_nb) - 1)
-                };
-                let ll_state_bits = if ll_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb - ll_state_nb)) & ((1u64 << ll_state_nb) - 1)
-                };
-                let ml_state_bits = if ml_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb - ll_state_nb - ml_state_nb))
-                        & ((1u64 << ml_state_nb) - 1)
-                };
-                let of_state_bits = if of_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - combined_nb)) & ((1u64 << of_state_nb) - 1)
-                };
-                reader.skip_bits(combined_nb);
+                let r = read_seq_bits_slow_raw(
+                    &mut reader,
+                    bs_len,
+                    bs_cont,
+                    bs_bc,
+                    of_extra_nb,
+                    ml_extra_nb,
+                    ll_extra_nb,
+                    ll_state_nb,
+                    ml_state_nb,
+                    of_state_nb,
+                );
+                bs_len = r.bs_len;
+                bs_cont = r.bs_cont;
+                bs_bc = r.bs_bc;
                 (
-                    of_extra,
-                    ml_extra,
-                    ll_extra,
-                    Some((ll_state_bits, ml_state_bits, of_state_bits)),
+                    r.of_extra, r.ml_extra, r.ll_extra, r.ll_bits, r.ml_bits, r.of_bits,
                 )
-            } else {
-                let bits = reader.peek_left_aligned(total_extra_nb);
-                let of_extra = if of_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb)) & ((1u64 << of_extra_nb) - 1)
-                };
-                let ml_extra = if ml_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb - ml_extra_nb)) & ((1u64 << ml_extra_nb) - 1)
-                };
-                let ll_extra = if ll_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb)) & ((1u64 << ll_extra_nb) - 1)
-                };
-                reader.skip_bits(total_extra_nb);
-                (of_extra, ml_extra, ll_extra, None)
             };
-            let offset_value = (1u64 << of_code_u) + of_extra;
-            let match_length = MATCH_LENGTH_BASE[ml_code_u] + ml_extra as u32;
-            let literals_length = LITERALS_LENGTH_BASE[ll_code_u] + ll_extra as u32;
+
+            ll_state = usize::from(ll_entry.baseline) + ll_bits as usize;
+            ml_state = usize::from(ml_entry.baseline) + ml_bits as usize;
+            of_state = usize::from(of_entry.baseline) + of_bits as usize;
+
+            let offset_value = u64::from(of_entry.base) + of_extra;
+            let match_length = (ml_entry.base + ml_extra as u32) as usize;
+            let literals_length = (ll_entry.base + ll_extra as u32) as usize;
 
             // リテラルのコピー
-            let literals_length = literals_length as usize;
             if literals_cursor + literals_length > literals.len() {
                 return Err(Error::BadSequencesSection);
             }
-            let append = literals_length + match_length as usize;
-            if append > append_limit - output.len() {
+            let append = literals_length + match_length;
+            if append > target_len - out_pos {
                 // どちらの上限に違反したかを調べて返す
-                if output.len() - start + append > max_output_size {
+                if out_pos - start + append > max_output_size {
                     return Err(Error::OutputTooLarge);
                 }
                 return Err(Error::BadBlockHeader);
             }
             if literals_length > 0 {
-                append_slice_reserved(
-                    output,
-                    &literals[literals_cursor..literals_cursor + literals_length],
-                );
+                if literals_length <= 8 && literals_cursor + 8 <= literals.len() {
+                    let c: [u8; 8] = literals[literals_cursor..literals_cursor + 8]
+                        .try_into()
+                        .expect("8 bytes");
+                    buf[out_pos..out_pos + 8].copy_from_slice(&c);
+                } else if literals_length <= 16 && literals_cursor + 16 <= literals.len() {
+                    let c0: [u8; 8] = literals[literals_cursor..literals_cursor + 8]
+                        .try_into()
+                        .expect("8 bytes");
+                    let c1: [u8; 8] = literals[literals_cursor + 8..literals_cursor + 16]
+                        .try_into()
+                        .expect("8 bytes");
+                    buf[out_pos..out_pos + 8].copy_from_slice(&c0);
+                    buf[out_pos + 8..out_pos + 16].copy_from_slice(&c1);
+                } else {
+                    copy_literals_long(
+                        buf,
+                        out_pos,
+                        &literals[literals_cursor..literals_cursor + literals_length],
+                    );
+                }
+                out_pos += literals_length;
+                literals_cursor += literals_length;
             }
-            literals_cursor += literals_length;
 
             // オフセット解決とリピートオフセット更新 (RFC 8878 Section 3.1.1.5)
-            let offset = self.resolve_offset(offset_value, literals_length == 0)?;
-            // マッチのコピー (オーバーラップもバイト単位で正しく処理する)。
+            let offset = if offset_value > 3 {
+                // リピートオフセットを 1 つずらして新オフセットを先頭に置く
+                let off = offset_value - 3;
+                rep2 = rep1;
+                rep1 = rep0;
+                rep0 = off;
+                off
+            } else {
+                // リピートコード
+                // 参照先のリピートオフセットを決める
+                // (リテラル長 0 の場合は 1 つずらす)
+                let idx = offset_value + u64::from(literals_length == 0);
+                // 参照したオフセットを先頭に回す (単一ステップの回転)
+                // idx 1 (Rep1 参照) は変化なし、idx 2 は Rep1 と Rep2 の入替、
+                // idx 3 は Rep3 を先頭に回す
+                match idx {
+                    1 => rep0,
+                    2 => {
+                        core::mem::swap(&mut rep0, &mut rep1);
+                        rep0
+                    }
+                    3 => {
+                        let off = rep2;
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = off;
+                        off
+                    }
+                    _ => {
+                        // Repeated_Offset1 - 1 (値 0 になる場合は不正)
+                        let off = rep0 - 1;
+                        if off == 0 {
+                            return Err(Error::BadOffset);
+                        }
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = off;
+                        off
+                    }
+                }
+            };
+
+            // マッチのコピー。
             // 既に展開した範囲を超える距離は辞書の末尾から遡る
             // (RFC 8878 Section 5)。辞書へ入るマッチは Window_Size を超えてよい。
             // 出力側だけを指すマッチは従来どおり Window_Size 以内に限る
-            self.copy_match(
+            let frame_pos = out_pos - frame_start;
+            // 出力側を参照する高速経路。参照元が出力内かつ Window_Size 以内なら
+            // 辞書の内容は関係しない (RFC 8878 Section 3.1.1.5)。
+            if offset >= 8 && offset <= frame_pos as u64 && offset <= window_size {
+                let off = offset as usize;
+                let mut src = out_pos - off;
+                let mut dst = out_pos;
+                let end = out_pos + match_length;
+                if match_length <= 8 {
+                    let c: [u8; 8] = buf[src..src + 8].try_into().expect("8 bytes");
+                    buf[dst..dst + 8].copy_from_slice(&c);
+                } else if match_length <= 16 {
+                    let c0: [u8; 8] = buf[src..src + 8].try_into().expect("8 bytes");
+                    buf[dst..dst + 8].copy_from_slice(&c0);
+                    let c1: [u8; 8] = buf[src + 8..src + 16].try_into().expect("8 bytes");
+                    buf[dst + 8..dst + 16].copy_from_slice(&c1);
+                } else {
+                    let n8 = (match_length + 7) & !7;
+                    if off >= n8 {
+                        let (hist, tail) = buf.split_at_mut(out_pos);
+                        let (dst_chunks, _) = tail[..n8].as_chunks_mut::<8>();
+                        let (src_chunks, _) = hist[src..src + n8].as_chunks::<8>();
+                        for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+                            *d = *s;
+                        }
+                    } else {
+                        while dst < end {
+                            let c0: [u8; 8] = buf[src..src + 8].try_into().expect("8 bytes");
+                            buf[dst..dst + 8].copy_from_slice(&c0);
+                            let c1: [u8; 8] = buf[src + 8..src + 16].try_into().expect("8 bytes");
+                            buf[dst + 8..dst + 16].copy_from_slice(&c1);
+                            src += 16;
+                            dst += 16;
+                        }
+                    }
+                }
+                out_pos = end;
+            } else {
+                out_pos = copy_match_slow(
+                    window_size,
+                    offset,
+                    match_length,
+                    frame_start,
+                    buf,
+                    out_pos,
+                    dictionary_content,
+                )?;
+            }
+        }
+
+        reader.restore_raw_parts(bs_len, bs_cont, bs_bc);
+
+        {
+            let ll_entry = ll_entries[ll_state & SEQ_TABLE_MASK];
+            let of_entry = of_entries[of_state & SEQ_TABLE_MASK];
+            let ml_entry = ml_entries[ml_state & SEQ_TABLE_MASK];
+
+            let of_extra_nb = u32::from(of_entry.extra_bits);
+            let ml_extra_nb = u32::from(ml_entry.extra_bits);
+            let ll_extra_nb = u32::from(ll_entry.extra_bits);
+            let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
+
+            let (of_extra, ml_extra, ll_extra) = if total_extra_nb <= 57 {
+                let mut bits = reader.peek_fast();
+                let of_extra = extract_top(bits, of_extra_nb);
+                bits <<= of_extra_nb;
+                let ml_extra = extract_top(bits, ml_extra_nb);
+                bits <<= ml_extra_nb;
+                let ll_extra = extract_top(bits, ll_extra_nb);
+                reader.skip_bits(total_extra_nb);
+                (of_extra, ml_extra, ll_extra)
+            } else {
+                let of_extra = reader.read_bits(of_extra_nb);
+                let ml_ll_nb = ml_extra_nb + ll_extra_nb;
+                let mut bits = reader.peek_fast();
+                let ml_extra = extract_top(bits, ml_extra_nb);
+                bits <<= ml_extra_nb;
+                let ll_extra = extract_top(bits, ll_extra_nb);
+                reader.skip_bits(ml_ll_nb);
+                (of_extra, ml_extra, ll_extra)
+            };
+
+            let offset_value = u64::from(of_entry.base) + of_extra;
+            let match_length = (ml_entry.base + ml_extra as u32) as usize;
+            let literals_length = (ll_entry.base + ll_extra as u32) as usize;
+
+            // リテラルのコピー
+            if literals_cursor + literals_length > literals.len() {
+                return Err(Error::BadSequencesSection);
+            }
+            let append = literals_length + match_length;
+            if append > target_len - out_pos {
+                // どちらの上限に違反したかを調べて返す
+                if out_pos - start + append > max_output_size {
+                    return Err(Error::OutputTooLarge);
+                }
+                return Err(Error::BadBlockHeader);
+            }
+            if literals_length > 0 {
+                buf[out_pos..out_pos + literals_length]
+                    .copy_from_slice(&literals[literals_cursor..literals_cursor + literals_length]);
+                out_pos += literals_length;
+                literals_cursor += literals_length;
+            }
+
+            let offset = if offset_value > 3 {
+                let off = offset_value - 3;
+                rep2 = rep1;
+                rep1 = rep0;
+                rep0 = off;
+                off
+            } else {
+                let idx = offset_value + u64::from(literals_length == 0);
+                match idx {
+                    1 => rep0,
+                    2 => {
+                        core::mem::swap(&mut rep0, &mut rep1);
+                        rep0
+                    }
+                    3 => {
+                        let off = rep2;
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = off;
+                        off
+                    }
+                    _ => {
+                        let off = rep0 - 1;
+                        if off == 0 {
+                            return Err(Error::BadOffset);
+                        }
+                        rep2 = rep1;
+                        rep1 = rep0;
+                        rep0 = off;
+                        off
+                    }
+                }
+            };
+
+            out_pos = copy_match_slow(
+                window_size,
                 offset,
                 match_length,
                 frame_start,
-                output,
+                buf,
+                out_pos,
                 dictionary_content,
             )?;
-
-            if !is_last {
-                // state 更新は LL → ML → OF の順 (RFC 8878 Section 3.1.1.3.2.1.2)。
-                // 追加ビットとまとめて先読みできなかった場合だけ、ここで読む。
-                let (ll_bits, ml_bits, of_bits) = if let Some(bits) = state_bits {
-                    bits
-                } else {
-                    // 最大値は 9 + 9 + 8 で 64 未満になる
-                    debug_assert!(total_state_nb <= 64, "state bits must fit in a read");
-                    let bits = reader.peek_left_aligned(total_state_nb);
-                    let ll_bits = if ll_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - ll_state_nb)) & ((1u64 << ll_state_nb) - 1)
-                    };
-                    let ml_bits = if ml_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - ll_state_nb - ml_state_nb)) & ((1u64 << ml_state_nb) - 1)
-                    };
-                    let of_bits = if of_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - total_state_nb)) & ((1u64 << of_state_nb) - 1)
-                    };
-                    reader.skip_bits(total_state_nb);
-                    (ll_bits, ml_bits, of_bits)
-                };
-                ll_state = (ll_entry.baseline + ll_bits as u32) as usize;
-                ml_state = (ml_entry.baseline + ml_bits as u32) as usize;
-                of_state = (of_entry.baseline + of_bits as u32) as usize;
-                if ll_state >= ll_table.entries.len()
-                    || ml_state >= ml_table.entries.len()
-                    || of_state >= of_table.entries.len()
-                {
-                    return Err(Error::BadSequencesSection);
-                }
-            }
         }
+
+        self.repeat_offsets = [rep0, rep1, rep2];
 
         // ビットストリームは正確に消費されなければならない
         // (先頭を超えて読んだ場合も不正)
@@ -1346,173 +1970,183 @@ impl Decoder {
 
         // 残ったリテラルは末尾に追加する (RFC 8878 Section 3.1.1.3.2)
         let remaining = literals.len() - literals_cursor;
-        if remaining > append_limit - output.len() {
-            if output.len() - start + remaining > max_output_size {
+        if remaining > target_len - out_pos {
+            if out_pos - start + remaining > max_output_size {
                 return Err(Error::OutputTooLarge);
             }
             return Err(Error::BadBlockHeader);
         }
-        append_slice_reserved(output, &literals[literals_cursor..]);
-
-        // このブロックで使ったテーブルを次ブロック以降の Repeat モード用に保持する
-        self.prev_literals_length_table = Some(ll_table);
-        self.prev_offset_table = Some(of_table);
-        self.prev_match_length_table = Some(ml_table);
+        if remaining > 0 {
+            buf[out_pos..out_pos + remaining].copy_from_slice(&literals[literals_cursor..]);
+            out_pos += remaining;
+        }
+        *logical_len = out_pos;
 
         Ok(())
     }
+}
 
-    /// シーケンス用 FSE テーブルを構築 (または取得) する。
-    ///
-    /// `cursor` はテーブル記述の読み出し位置で、消費したぶん進める。
-    fn build_sequence_table(
-        &self,
-        mode: SequenceCompressionMode,
-        cursor: &mut usize,
-        section: &[u8],
-        spec: &SequenceTableSpec,
-        previous: Option<&FseTable>,
-    ) -> Result<FseTable, Error> {
-        match mode {
-            SequenceCompressionMode::Predefined => {
-                fse::predefined_table(spec.default_distribution, spec.default_accuracy_log)
+struct SlowSeqBits {
+    of_extra: u64,
+    ml_extra: u64,
+    ll_extra: u64,
+    ll_bits: u64,
+    ml_bits: u64,
+    of_bits: u64,
+    bs_len: usize,
+    bs_cont: u64,
+    bs_bc: u32,
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "シーケンスビット読み出しのフォールバック引数"
+)]
+fn read_seq_bits_slow_raw(
+    reader: &mut BackwardBitReader<'_>,
+    bs_len: usize,
+    bs_cont: u64,
+    bs_bc: u32,
+    of_extra_nb: u32,
+    ml_extra_nb: u32,
+    ll_extra_nb: u32,
+    ll_state_nb: u32,
+    ml_state_nb: u32,
+    of_state_nb: u32,
+) -> SlowSeqBits {
+    reader.restore_raw_parts(bs_len, bs_cont, bs_bc);
+    let of_extra = reader.read_bits(of_extra_nb);
+    let ml_ll_nb = ml_extra_nb + ll_extra_nb;
+    let mut bits = reader.peek_fast();
+    let ml_extra = extract_top(bits, ml_extra_nb);
+    bits <<= ml_extra_nb;
+    let ll_extra = extract_top(bits, ll_extra_nb);
+    reader.skip_bits(ml_ll_nb);
+    // state 更新は LL → ML → OF の順 (RFC 8878 Section 3.1.1.3.2.1.2)。
+    let state_nb = ll_state_nb + ml_state_nb + of_state_nb;
+    let mut sbits = reader.peek_fast();
+    let ll_bits = extract_top(sbits, ll_state_nb);
+    sbits <<= ll_state_nb;
+    let ml_bits = extract_top(sbits, ml_state_nb);
+    sbits <<= ml_state_nb;
+    let of_bits = extract_top(sbits, of_state_nb);
+    reader.skip_bits(state_nb);
+    let (_, nl, nc, nbc) = reader.raw_parts();
+    SlowSeqBits {
+        of_extra,
+        ml_extra,
+        ll_extra,
+        ll_bits,
+        ml_bits,
+        of_bits,
+        bs_len: nl,
+        bs_cont: nc,
+        bs_bc: nbc,
+    }
+}
+
+#[inline(never)]
+fn copy_literals_long(buf: &mut [u8], out_pos: usize, src: &[u8]) {
+    let dst = &mut buf[out_pos..out_pos + src.len()];
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+        *d = *s;
+    }
+    for (d, s) in d_rem.iter_mut().zip(s_rem.iter()) {
+        *d = *s;
+    }
+}
+
+/// 1 つのマッチを `buf` の `out_pos` 以降へコピーし、更新後の位置を返す。
+///
+/// `offset` が現在の展開位置より大きければ、差分だけ辞書の末尾から読む。
+/// マッチが辞書と出力の境界をまたぐ場合は、辞書を読み終えた続きを
+/// 出力の先頭から読む (v1.6.0 の `ZSTD_execSequenceEnd` と同じ分岐)。
+#[inline(never)]
+fn copy_match_slow(
+    window_size: u64,
+    offset: u64,
+    length: usize,
+    frame_start: usize,
+    buf: &mut [u8],
+    out_pos: usize,
+    dictionary_content: &[u8],
+) -> Result<usize, Error> {
+    if offset == 0 {
+        return Err(Error::BadOffset);
+    }
+    let pos = out_pos;
+    let frame_pos = pos - frame_start;
+    if offset <= frame_pos as u64 && offset <= window_size {
+        let off = offset as usize;
+        let end = pos + length;
+        if off >= 8 {
+            let mut src = pos - off;
+            let mut dst = pos;
+            while dst < end {
+                let c0: [u8; 8] = buf[src..src + 8].try_into().expect("8 bytes");
+                buf[dst..dst + 8].copy_from_slice(&c0);
+                let c1: [u8; 8] = buf[src + 8..src + 16].try_into().expect("8 bytes");
+                buf[dst + 8..dst + 16].copy_from_slice(&c1);
+                src += 16;
+                dst += 16;
             }
-            SequenceCompressionMode::Rle => {
-                if *cursor >= section.len() {
-                    return Err(Error::UnexpectedEof);
+        } else if off == 1 {
+            let byte = buf[pos - 1];
+            let pattern = [byte; 8];
+            let mut dst = pos;
+            while dst < end {
+                buf[dst..dst + 8].copy_from_slice(&pattern);
+                dst += 8;
+            }
+        } else {
+            let seed_end = end.min(pos + 16);
+            let mut cur = pos;
+            while cur < seed_end {
+                buf[cur] = buf[cur - off];
+                cur += 1;
+            }
+            if cur < end {
+                let step = match off {
+                    2 | 4 => 8,
+                    3 => 9,
+                    5 => 10,
+                    6 => 12,
+                    _ => 14,
+                };
+                while cur < end {
+                    let c: [u8; 8] = buf[cur - step..cur - step + 8].try_into().expect("8 bytes");
+                    buf[cur..cur + 8].copy_from_slice(&c);
+                    cur += 8;
                 }
-                let symbol = section[*cursor];
-                *cursor += 1;
-                if usize::from(symbol) > spec.max_code {
-                    return Err(Error::BadSequencesSection);
-                }
-                Ok(FseTable::new_rle(symbol))
             }
-            SequenceCompressionMode::FseCompressed => {
-                let (normalized, consumed) = fse::parse_normalized_counts(
-                    &section[*cursor..],
-                    spec.max_code,
-                    spec.max_accuracy_log,
-                )?;
-                *cursor += consumed;
-                fse::build_decode_table(&normalized.probabilities, normalized.accuracy_log)
-            }
-            SequenceCompressionMode::Repeat => previous.cloned().ok_or(Error::BadSequencesSection),
         }
+        return Ok(end);
+    }
+    if offset <= frame_pos as u64 {
+        // 出力内を参照しているがウィンドウ外
+        return Err(Error::BadOffset);
     }
 
-    /// 1 つのマッチを `output` へコピーする。
-    ///
-    /// `offset` が現在の展開位置より大きければ、差分だけ辞書の末尾から読む。
-    /// マッチが辞書と出力の境界をまたぐ場合は、辞書を読み終えた続きを
-    /// 出力の先頭から読む (v1.6.0 の `ZSTD_execSequenceEnd` と同じ分岐)。
-    #[inline]
-    fn copy_match(
-        &mut self,
-        offset: u64,
-        match_length: u32,
-        frame_start: usize,
-        output: &mut Vec<u8>,
-        dictionary_content: &[u8],
-    ) -> Result<(), Error> {
-        if offset == 0 {
-            return Err(Error::BadOffset);
-        }
-        let frame_pos = output.len() - frame_start;
-        let length = match_length as usize;
-        // 出力側を参照する高速経路。参照元が出力内かつ Window_Size 以内なら
-        // 辞書の内容は関係しない (RFC 8878 Section 3.1.1.5)。
-        if offset <= frame_pos as u64 && offset <= self.window_size {
-            let offset_usize = offset as usize;
-            if offset_usize >= length {
-                // 非オーバーラップ
-                let source = output.len() - offset_usize;
-                // コピー元とコピー先は重ならない
-                output.extend_from_within(source..source + length);
-            } else {
-                // オーバーラップするマッチは offset バイトずつ複製する
-                let mut remaining = length;
-                while remaining > 0 {
-                    let chunk = offset_usize.min(remaining);
-                    let source = output.len() - offset_usize;
-                    // chunk <= offset なのでコピー元とコピー先は重ならない
-                    output.extend_from_within(source..source + chunk);
-                    remaining -= chunk;
-                }
-            }
-            return Ok(());
-        }
-        if offset <= frame_pos as u64 {
-            // 出力内を参照しているがウィンドウ外
-            return Err(Error::BadOffset);
-        }
-
-        for _ in 0..match_length {
-            let frame_pos = output.len() - frame_start;
-            if offset > frame_pos as u64 {
-                let into_dictionary = offset - frame_pos as u64;
-                if into_dictionary > dictionary_content.len() as u64 {
-                    return Err(Error::BadOffset);
-                }
-                let index = dictionary_content.len() - into_dictionary as usize;
-                output.push(dictionary_content[index]);
-            } else {
-                let source = output.len() - offset as usize;
-                let byte = output[source];
-                output.push(byte);
-            }
-        }
-        Ok(())
-    }
-
-    /// オフセット値から実際のオフセットを解決し、リピートオフセットを更新する
-    /// (RFC 8878 Section 3.1.1.5)。
-    ///
-    /// オフセット値 1-3 はリピートコードを意味する。リテラル長が 0 の場合は
-    /// リピートオフセットが 1 つずれる。
-    fn resolve_offset(
-        &mut self,
-        offset_value: u64,
-        literals_length_zero: bool,
-    ) -> Result<u64, Error> {
-        if offset_value > 3 {
-            // リピートオフセットを 1 つずらして新オフセットを先頭に置く
-            let offset = offset_value - 3;
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-            self.repeat_offsets[0] = offset;
-            return Ok(offset);
-        }
-        // リピートコード
-        if literals_length_zero && offset_value == 3 {
-            // Repeated_Offset1 - 1 (値 0 になる場合は不正)
-            let offset = self.repeat_offsets[0] - 1;
-            if offset == 0 {
+    let mut cur = pos;
+    for _ in 0..length {
+        let fp = cur - frame_start;
+        if offset > fp as u64 {
+            let into_dictionary = offset - fp as u64;
+            if into_dictionary > dictionary_content.len() as u64 {
                 return Err(Error::BadOffset);
             }
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-            self.repeat_offsets[0] = offset;
-            return Ok(offset);
+            let index = dictionary_content.len() - into_dictionary as usize;
+            buf[cur] = dictionary_content[index];
+        } else {
+            buf[cur] = buf[cur - offset as usize];
         }
-        // 参照先のリピートオフセットを決める
-        // (リテラル長 0 の場合は 1 つずらす)
-        let index = usize::try_from(offset_value + u64::from(literals_length_zero))
-            .expect("offset_value is at most 3")
-            - 1;
-        let offset = self.repeat_offsets[index];
-        // 参照したオフセットを先頭に回す (単一ステップの回転)
-        // index 0 (Rep1 参照) は変化なし、index 1 は Rep1 と Rep2 の入替、
-        // index 2 は Rep3 を先頭に回す
-        if index == 1 {
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-        } else if index == 2 {
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-        }
-        self.repeat_offsets[0] = offset;
-        Ok(offset)
+        cur += 1;
     }
+    Ok(cur)
 }
 
 /// `bit_offset` ビット目から `bits` ビットのフィールド値を取り出す

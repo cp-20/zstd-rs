@@ -52,15 +52,6 @@ impl FseTable {
         }
     }
 
-    /// 検証済みの state からエントリを取得する。
-    ///
-    /// 呼び出し側は `state < self.entries.len()` を保証すること。
-    #[inline]
-    pub(crate) fn entry_unchecked(&self, state: usize) -> FseEntry {
-        debug_assert!(state < self.entries.len());
-        self.entries[state]
-    }
-
     /// 現在の state のシンボルを復号する。
     ///
     /// `state` はテーブルの範囲内でなければならない (範囲外は panic する)。
@@ -255,7 +246,16 @@ pub fn normalize_counts(
     if distributed > scale {
         // 頻度の降順に並べて大きいものから減らす
         let mut order = present.clone();
-        order.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
+        for i in 1..order.len() {
+            let sym = order[i];
+            let c = counts[sym];
+            let mut j = i;
+            while j > 0 && counts[order[j - 1]] < c {
+                order[j] = order[j - 1];
+                j -= 1;
+            }
+            order[j] = sym;
+        }
         let mut excess = distributed - scale;
         for &symbol in &order {
             if excess == 0 {
@@ -270,20 +270,16 @@ pub fn normalize_counts(
             "failed to reduce the distribution to the table size"
         );
     } else if distributed < scale {
-        let mut order = present.clone();
-        order.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
-        let mut shortage = scale - distributed;
-        for &symbol in &order {
-            if shortage == 0 {
-                break;
+        let mut best = present[0];
+        let mut best_count = counts[best];
+        for &symbol in &present[1..] {
+            let c = counts[symbol];
+            if c > best_count {
+                best = symbol;
+                best_count = c;
             }
-            normalized[symbol] += shortage as i16;
-            shortage = 0;
         }
-        debug_assert_eq!(
-            shortage, 0,
-            "failed to fill the distribution up to the table size"
-        );
+        normalized[best] += (scale - distributed) as i16;
     }
 
     Ok(normalized)
@@ -297,7 +293,6 @@ pub fn write_normalized_counts(probabilities: &[i16], accuracy_log: u8) -> Resul
     if !(MIN_ACCURACY_LOG..=MAX_ACCURACY_LOG).contains(&accuracy_log) {
         return Err(Error::BadFseTable);
     }
-    // 分布の合計検証
     let mut total: i32 = 0;
     for &p in probabilities {
         if p == -1 {
@@ -312,12 +307,10 @@ pub fn write_normalized_counts(probabilities: &[i16], accuracy_log: u8) -> Resul
         return Err(Error::BadFseTable);
     }
 
-    let mut bits: Vec<bool> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(probabilities.len() + 4);
     // 先頭 4 ビットに accuracy log - 5 を書く
-    let log_nibble = accuracy_log - MIN_ACCURACY_LOG;
-    for i in 0..4 {
-        bits.push((log_nibble >> i) & 1 == 1);
-    }
+    let mut bit_buf: u64 = u64::from(accuracy_log - MIN_ACCURACY_LOG);
+    let mut bit_count: u32 = 4;
 
     let table_size: u32 = 1 << accuracy_log;
     let mut remaining: i32 = i32::try_from(table_size + 1).expect("table size fits in i32");
@@ -339,19 +332,28 @@ pub fn write_normalized_counts(probabilities: &[i16], accuracy_log: u8) -> Resul
             while symbol < alphabet_size && probabilities[symbol] == 0 {
                 symbol += 1;
             }
-            let run = symbol - start;
-            let mut rest = run;
+            let mut rest = symbol - start;
             while rest >= 3 {
                 // 3 を書く
-                bits.push(true);
-                bits.push(true);
+                bit_buf |= 3u64 << bit_count;
+                bit_count += 2;
+                if bit_count >= 32 {
+                    out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+                    bit_buf >>= 32;
+                    bit_count -= 32;
+                }
                 rest -= 3;
             }
             // 残り (0-2) を書く
-            bits.push(rest & 1 == 1);
-            bits.push(rest & 2 == 2);
-            // 末尾のゼロで分布が完成した場合はループを抜ける
+            bit_buf |= (rest as u64) << bit_count;
+            bit_count += 2;
+            if bit_count >= 32 {
+                out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+                bit_buf >>= 32;
+                bit_count -= 32;
+            }
             if symbol >= alphabet_size {
+                // 末尾のゼロで分布が完成した場合はループを抜ける
                 break;
             }
         }
@@ -371,8 +373,13 @@ pub fn write_normalized_counts(probabilities: &[i16], accuracy_log: u8) -> Resul
         } else {
             nb_bits
         };
-        for i in 0..write_bits {
-            bits.push((value >> i) & 1 == 1);
+        let mask = (1u64 << write_bits) - 1;
+        bit_buf |= (u64::from(value as u32) & mask) << bit_count;
+        bit_count += write_bits;
+        if bit_count >= 32 {
+            out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+            bit_buf >>= 32;
+            bit_count -= 32;
         }
         previous_zero = probability == 0;
         if remaining < i32::try_from(threshold).expect("threshold fits in i32") {
@@ -389,14 +396,13 @@ pub fn write_normalized_counts(probabilities: &[i16], accuracy_log: u8) -> Resul
     }
 
     // バイト境界に切り上げる
-    while !bits.len().is_multiple_of(8) {
-        bits.push(false);
+    while bit_count >= 8 {
+        out.push(bit_buf as u8);
+        bit_buf >>= 8;
+        bit_count -= 8;
     }
-    let mut out = vec![0u8; bits.len() / 8];
-    for (i, &bit) in bits.iter().enumerate() {
-        if bit {
-            out[i / 8] |= 1 << (i % 8);
-        }
+    if bit_count > 0 {
+        out.push(bit_buf as u8);
     }
     Ok(out)
 }
@@ -449,32 +455,39 @@ pub fn encode_two_state_symbols(
     }
 
     // フィールドをデコード順に並べて逆順に書き出す
-    let mut fields: Vec<(u64, u32)> = Vec::new();
-    fields.push((states[0] as u64, log_bits));
-    fields.push((states[1] as u64, log_bits));
-    for &(bits, nb) in &transitions[..symbols.len() - 2] {
+    let mut out: Vec<u8> = Vec::with_capacity(symbols.len() + 4);
+    let mut bit_buf: u64 = 0;
+    let mut bit_count: u32 = 0;
+
+    for &(bits, nb) in transitions[..symbols.len() - 2].iter().rev() {
         if nb == 0 {
             // 0 ビットの遷移はビットストリームに何も書かない
             continue;
         }
-        fields.push((bits as u64, u32::from(nb)));
-    }
-
-    let mut bits: Vec<bool> = Vec::new();
-    for &(value, nb) in fields.iter().rev() {
-        for i in 0..nb {
-            bits.push((value >> i) & 1 == 1);
+        let nb_u = u32::from(nb);
+        let mask = (1u64 << nb_u) - 1;
+        bit_buf |= (u64::from(bits) & mask) << bit_count;
+        bit_count += nb_u;
+        if bit_count >= 32 {
+            out.extend_from_slice(&(bit_buf as u32).to_le_bytes());
+            bit_buf >>= 32;
+            bit_count -= 32;
         }
     }
-    bits.push(true);
-    while !bits.len().is_multiple_of(8) {
-        bits.push(false);
+    let state_mask = (1u64 << log_bits) - 1;
+    bit_buf |= ((states[1] as u64) & state_mask) << bit_count;
+    bit_count += log_bits;
+    bit_buf |= ((states[0] as u64) & state_mask) << bit_count;
+    bit_count += log_bits;
+    bit_buf |= 1u64 << bit_count;
+    bit_count += 1;
+    while bit_count >= 8 {
+        out.push(bit_buf as u8);
+        bit_buf >>= 8;
+        bit_count -= 8;
     }
-    let mut out = vec![0u8; bits.len() / 8];
-    for (i, &bit) in bits.iter().enumerate() {
-        if bit {
-            out[i / 8] |= 1 << (i % 8);
-        }
+    if bit_count > 0 {
+        out.push(bit_buf as u8);
     }
     Ok(out)
 }
@@ -494,6 +507,38 @@ pub fn parse_normalized_counts(
     max_symbol: usize,
     max_accuracy_log: u8,
 ) -> Result<(NormalizedCounts, usize), Error> {
+    if max_symbol < 256 {
+        let mut buf = [0i16; 256];
+        let (len, accuracy_log, consumed) =
+            parse_normalized_counts_into(data, max_symbol, max_accuracy_log, &mut buf)?;
+        return Ok((
+            NormalizedCounts {
+                probabilities: buf[..len].to_vec(),
+                accuracy_log,
+            },
+            consumed,
+        ));
+    }
+    let cap = max_symbol.saturating_add(1).min(4096);
+    let mut buf = alloc::vec![0i16; cap];
+    let (len, accuracy_log, consumed) =
+        parse_normalized_counts_into(data, max_symbol, max_accuracy_log, &mut buf)?;
+    buf.truncate(len);
+    Ok((
+        NormalizedCounts {
+            probabilities: buf,
+            accuracy_log,
+        },
+        consumed,
+    ))
+}
+
+pub(crate) fn parse_normalized_counts_into(
+    data: &[u8],
+    max_symbol: usize,
+    max_accuracy_log: u8,
+    out: &mut [i16],
+) -> Result<(usize, u8, usize), Error> {
     if data.is_empty() {
         return Err(Error::BadFseTable);
     }
@@ -512,7 +557,8 @@ pub fn parse_normalized_counts(
     let mut nb_bits: u32 = log_bits + 1;
     // 直前の確率が 0 だったか (連続ゼロのリピートフラグ読みに影響)
     let mut previous_zero = false;
-    let mut probabilities: Vec<i16> = Vec::new();
+    let limit = (max_symbol + 1).min(out.len());
+    let mut len = 0usize;
 
     loop {
         if previous_zero {
@@ -522,15 +568,16 @@ pub fn parse_normalized_counts(
             loop {
                 let flag = reader.peek_bits(2);
                 reader.skip_bits(2)?;
-                if flag == 3 {
-                    // 3 個のゼロシンボルを追加して次のフラグへ
-                    probabilities.extend(core::iter::repeat_n(0, 3));
-                } else {
-                    probabilities.extend(core::iter::repeat_n(0, flag as usize));
-                    break;
-                }
-                if probabilities.len() > max_symbol + 1 {
+                let zeros = flag as usize;
+                if len + zeros > limit {
                     return Err(Error::BadFseTable);
+                }
+                for slot in &mut out[len..len + zeros] {
+                    *slot = 0;
+                }
+                len += zeros;
+                if flag < 3 {
+                    break;
                 }
             }
         }
@@ -562,10 +609,11 @@ pub fn parse_normalized_counts(
             // -1 は合計計算上 1 ポイントとして扱う
             remaining -= 1;
         }
-        probabilities.push(probability as i16);
-        if probabilities.len() > max_symbol + 1 {
+        if len >= limit {
             return Err(Error::BadFseTable);
         }
+        out[len] = probability as i16;
+        len += 1;
         previous_zero = probability == 0;
 
         if remaining < i32::try_from(threshold).expect("threshold is small") {
@@ -588,13 +636,7 @@ pub fn parse_normalized_counts(
     }
 
     let consumed = reader.consumed_bytes();
-    Ok((
-        NormalizedCounts {
-            probabilities,
-            accuracy_log,
-        },
-        consumed,
-    ))
+    Ok((len, accuracy_log, consumed))
 }
 
 /// 2 つの state が 1 つの分布テーブルを共有する FSE ビットストリームを復号する

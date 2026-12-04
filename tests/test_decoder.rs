@@ -469,3 +469,84 @@ fn rejects_four_stream_literals_below_minimum() {
         "4 ストリームの最小リテラル数を下回る入力は拒否するはず"
     );
 }
+
+fn build_tiny_compressed_blocks_frame(num_blocks: usize) -> Vec<u8> {
+    let payload: [u8; 11] = [
+        0x20, b'a', b'b', b'c', b'd', 0x01, 0x54, 0x04, 0x00, 0x01, 0x01,
+    ];
+    let mut frame = Vec::with_capacity(6 + num_blocks * 14);
+    frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    frame.push(0x00);
+    frame.push(0x38);
+    for i in 0..num_blocks {
+        let is_last = u32::from(i + 1 == num_blocks);
+        let header = ((payload.len() as u32) << 3) | (2 << 1) | is_last;
+        frame.push((header & 0xFF) as u8);
+        frame.push(((header >> 8) & 0xFF) as u8);
+        frame.push(((header >> 16) & 0xFF) as u8);
+        frame.extend_from_slice(&payload);
+    }
+    frame
+}
+
+#[test]
+fn decodes_many_tiny_compressed_blocks_without_quadratic_zeroing() {
+    let num_blocks = 10_000;
+    let frame = build_tiny_compressed_blocks_frame(num_blocks);
+    let mut decoder = Decoder::new();
+    let mut output = Vec::new();
+    decoder
+        .decompress(&frame, &mut output, num_blocks * 8)
+        .expect("大量の小圧縮ブロックを復号できるはず");
+    assert_eq!(output.len(), num_blocks * 8);
+    assert_eq!(&output[..8], b"abcddddd");
+    assert_eq!(&output[output.len() - 8..], b"abcddddd");
+}
+
+#[test]
+fn clamps_reservation_to_small_max_output_size() {
+    let frame = build_tiny_compressed_blocks_frame(8);
+    let mut decoder = Decoder::new();
+    let mut output = Vec::new();
+    decoder
+        .decompress(&frame, &mut output, 64)
+        .expect("上限内の小ブロック列を復号できるはず");
+    assert_eq!(output.len(), 64);
+    assert!(
+        output.capacity() <= 256,
+        "小さい上限で 128 KiB を確保しないはず (capacity = {})",
+        output.capacity()
+    );
+}
+
+#[test]
+fn handles_two_byte_zero_sequence_count_without_underflow() {
+    let mut ok_frame = Vec::new();
+    ok_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    ok_frame.push(0x00);
+    ok_frame.push(0x00);
+    let ok_payload: [u8; 7] = [0x20, b'a', b'b', b'c', b'd', 0x80, 0x00];
+    let ok_header = ((ok_payload.len() as u32) << 3) | (2 << 1) | 1;
+    ok_frame.extend_from_slice(&ok_header.to_le_bytes()[..3]);
+    ok_frame.extend_from_slice(&ok_payload);
+    assert_eq!(
+        decoder::decode(&ok_frame).expect("2 バイト表現の 0 シーケンスを復号できるはず"),
+        b"abcd"
+    );
+
+    let mut bad_frame = Vec::new();
+    bad_frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    bad_frame.push(0x00);
+    bad_frame.push(0x00);
+    let bad_payload: [u8; 10] = [0x20, b'a', b'b', b'c', b'd', 0x80, 0x00, 0x54, 0x00, 0x01];
+    let bad_header = ((bad_payload.len() as u32) << 3) | (2 << 1) | 1;
+    bad_frame.extend_from_slice(&bad_header.to_le_bytes()[..3]);
+    bad_frame.extend_from_slice(&bad_payload);
+    let mut decoder = Decoder::new();
+    let mut output = b"keep".to_vec();
+    assert_eq!(
+        decoder.decompress(&bad_frame, &mut output, usize::MAX),
+        Err(Error::BadSequencesSection)
+    );
+    assert_eq!(output, b"keep");
+}

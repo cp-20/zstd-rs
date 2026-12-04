@@ -8,17 +8,17 @@
 //! - シーケンスは貪欲マッチングで求める。フレーム履歴では 7 バイトの
 //!   ハッシュとリピート距離を試す。辞書は 4 バイトのハッシュを使う
 //! - FSE テーブルは既定分布 / RLE / 独自分布 (FSE_Compressed) の中から
-//!   参照実装 ZSTD_selectEncodingType の判断基準で選ぶ (Repeat は使わない)
+//!   参照実装 ZSTD_selectEncodingType の判断基準で選ぶ (Repeat モードも使う)
 //! - リピートオフセット (RFC 8878 Section 3.1.1.5) を活用する
 //! - 辞書を渡した場合、その内容をフレーム直前の過去として参照する
 //!   (RFC 8878 Section 5)。整形済み辞書のリピートオフセットと
-//!   Dictionary_ID もフレームに反映する。エントロピー表の Repeat モードは
-//!   書かない
+//!   Dictionary_ID もフレームに反映する。辞書のエントロピー表に対する
+//!   Repeat モードは書かない
 //!
 //! 性能より正しさを優先するため、以下を参照実装から意図的に簡単化している。
 //!
 //! - 深度上限超過時の再均衡 (HUF_setMaxHeight) の代わりに
-//!   頻度を半減して構築し直す
+//!   長さ制限再均衡を行う
 //! - 正規化確率の「1 未満」(-1) を使わない (出現シンボルはすべて 1 以上)
 //! - マッチ探索は貪欲法のみ (遅延評価や最適パースなし)
 //!
@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 
 use crate::dictionary::Dictionary;
 use crate::error::Error;
-use crate::fse::{self, FseTable};
+use crate::fse;
 use crate::xxhash;
 
 /// ブロックの最大サイズ (RFC 8878 Section 3.1.1.2.4)。
@@ -191,7 +191,7 @@ fn encode_with_dictionary(
     // Block_Maximum_Size = min(Window_Size, 128KB)
     let block_max = window_size.min(BLOCK_MAX_SIZE);
 
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity((input.len() / 8).saturating_mul(5).max(256));
     // マジックナンバー
     output.extend_from_slice(&0xFD2FB528u32.to_le_bytes());
     // RFC 8878 Section 3.1.1.1.4: Frame_Content_Size は任意のヘッダ項目である。
@@ -251,8 +251,10 @@ fn encode_with_dictionary(
         repeat_offsets: dictionary
             .map(Dictionary::repeat_offsets)
             .unwrap_or([1, 4, 8]),
-        last_tree_weights: None,
+        last_tree_codes: [0u32; 256],
+        has_last_tree: false,
     };
+    let mut scratch = EncoderScratch::new();
     // ブロック列
     let mut offset = 0usize;
     if dictionary.is_none() && input.len() < i32::MAX as usize {
@@ -268,6 +270,7 @@ fn encode_with_dictionary(
                 &mut finder,
                 is_last,
                 &mut state,
+                &mut scratch,
                 &mut output,
             );
             offset = end;
@@ -291,6 +294,7 @@ fn encode_with_dictionary(
                 window_size,
                 is_last,
                 &mut state,
+                &mut scratch,
                 &mut output,
             );
             offset = end;
@@ -333,6 +337,65 @@ fn write_block_header(size: usize, block_type: u32, is_last: bool, output: &mut 
     output.push(((header >> 16) & 0xFF) as u8);
 }
 
+fn patch_block_header(size: usize, block_type: u32, is_last: bool, dst: &mut [u8]) {
+    let header = (size as u32) << 3 | (block_type << 1) | u32::from(is_last);
+    dst[0] = (header & 0xFF) as u8;
+    dst[1] = ((header >> 8) & 0xFF) as u8;
+    dst[2] = ((header >> 16) & 0xFF) as u8;
+}
+
+struct EncoderScratch {
+    sequences: Vec<Sequence>,
+    literals: Vec<u8>,
+    codes: Vec<SequenceCode>,
+    predefined_ll: Option<StateWalkerTemplate>,
+    predefined_of: Option<StateWalkerTemplate>,
+    predefined_ml: Option<StateWalkerTemplate>,
+    prev_ll: Option<StateWalkerTemplate>,
+    prev_of: Option<StateWalkerTemplate>,
+    prev_ml: Option<StateWalkerTemplate>,
+    trial_ll: Option<StateWalkerTemplate>,
+    trial_of: Option<StateWalkerTemplate>,
+    trial_ml: Option<StateWalkerTemplate>,
+}
+
+impl EncoderScratch {
+    fn new() -> Self {
+        Self {
+            sequences: Vec::new(),
+            literals: Vec::new(),
+            codes: Vec::new(),
+            predefined_ll: None,
+            predefined_of: None,
+            predefined_ml: None,
+            prev_ll: None,
+            prev_of: None,
+            prev_ml: None,
+            trial_ll: None,
+            trial_of: None,
+            trial_ml: None,
+        }
+    }
+
+    fn commit_sequence_tables(&mut self) {
+        if let Some(t) = self.trial_ll.take() {
+            self.prev_ll = Some(t);
+        }
+        if let Some(t) = self.trial_of.take() {
+            self.prev_of = Some(t);
+        }
+        if let Some(t) = self.trial_ml.take() {
+            self.prev_ml = Some(t);
+        }
+    }
+
+    fn discard_sequence_tables(&mut self) {
+        self.trial_ll = None;
+        self.trial_of = None;
+        self.trial_ml = None;
+    }
+}
+
 /// 1 ブロックを圧縮して書き込む。
 ///
 /// `dictionary_content` は辞書の内容で、ブロック先頭からのマッチの参照先になる。
@@ -340,6 +403,10 @@ fn write_block_header(size: usize, block_type: u32, is_last: bool, output: &mut 
 /// フレーム先頭基準で数える必要があるため、探索側へ渡す。ブロックをまたぐ
 /// 出力履歴は探索対象にしていない。圧縮が効かない場合は raw ブロックに
 /// フォールバックする。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "スクラッチを再利用したブロック出力の引数"
+)]
 fn emit_block(
     block: &[u8],
     dictionary_content: &[u8],
@@ -347,6 +414,7 @@ fn emit_block(
     window_size: usize,
     is_last: bool,
     state: &mut FrameState,
+    scratch: &mut EncoderScratch,
     output: &mut Vec<u8>,
 ) {
     // ブロック全体が同一バイトなら RLE ブロックが最小
@@ -360,20 +428,32 @@ fn emit_block(
     // 圧縮ブロックを採用したときだけ確定させる。圧縮候補を作る過程で
     // リピートオフセットや Huffman テーブルを更新してしまうと、
     // raw を選んだときにデコーダの状態とずれる。
-    let mut trial_state = state.clone();
-    match build_compressed_block(
+    let mut trial_state = *state;
+    let header_pos = output.len();
+    output.extend_from_slice(&[0u8; 3]);
+    let ok = build_compressed_block_into(
         block,
         dictionary_content,
         frame_offset,
         window_size,
         &mut trial_state,
-    ) {
-        Some(compressed) if compressed.len() < block.len() => {
-            write_block_header(compressed.len(), 2, is_last, output);
-            output.extend_from_slice(&compressed);
-            *state = trial_state;
-        }
-        _ => emit_raw_block(block, is_last, output),
+        scratch,
+        output,
+    );
+    let payload_len = output.len() - (header_pos + 3);
+    if ok && payload_len < block.len() {
+        patch_block_header(
+            payload_len,
+            2,
+            is_last,
+            &mut output[header_pos..header_pos + 3],
+        );
+        *state = trial_state;
+        scratch.commit_sequence_tables();
+    } else {
+        output.truncate(header_pos);
+        scratch.discard_sequence_tables();
+        emit_raw_block(block, is_last, output);
     }
 }
 
@@ -387,6 +467,7 @@ fn emit_block_history(
     finder: &mut HistoryMatchFinder<'_>,
     is_last: bool,
     state: &mut FrameState,
+    scratch: &mut EncoderScratch,
     output: &mut Vec<u8>,
 ) {
     // ブロック全体が同一バイトなら RLE ブロックが最小
@@ -403,104 +484,167 @@ fn emit_block_history(
     // raw フォールバック時に備え、状態の更新は圧縮ブロックを
     // 採用したときだけ確定させる。ハッシュ表への履歴登録は、
     // 出力が raw でも圧縮でも同じバイト列を指すため巻き戻さない。
-    let mut trial_state = state.clone();
-    let sequences =
-        find_sequences_history(block, block_start, finder, &mut trial_state.repeat_offsets);
-    let compressed = sequences.and_then(|sequences| {
-        build_compressed_block_from_sequences(block, &sequences, &mut trial_state)
-    });
-    match compressed {
-        Some(compressed) if compressed.len() < block.len() => {
-            write_block_header(compressed.len(), 2, is_last, output);
-            output.extend_from_slice(&compressed);
-            *state = trial_state;
+    let mut trial_state = *state;
+    let mut ll_counts = [0u32; 36];
+    let mut of_counts = [0u32; 32];
+    let mut ml_counts = [0u32; 53];
+    let Some(lit_len) = find_and_collect_history(
+        block,
+        block_start,
+        finder,
+        &mut trial_state.repeat_offsets,
+        scratch,
+        &mut ll_counts,
+        &mut of_counts,
+        &mut ml_counts,
+    ) else {
+        emit_raw_block(block, is_last, output);
+        return;
+    };
+    let header_pos = output.len();
+    output.extend_from_slice(&[0u8; 3]);
+    let literals = &scratch.literals[..lit_len];
+    match build_huffman_plan(literals, trial_state.last_tree_codes()) {
+        Some(plan) if plan.total_size() < raw_literals_section_size(lit_len) => {
+            write_compressed_literals_section(literals, &plan, output);
+            if plan.new_tree {
+                trial_state.set_last_tree_codes(&plan.codes);
+            }
         }
-        _ => emit_raw_block(block, is_last, output),
+        _ => {
+            write_raw_literals_section(literals, output);
+        }
+    }
+    let ok = write_sequences_from_codes(scratch, &ll_counts, &of_counts, &ml_counts, output);
+    let payload_len = output.len() - (header_pos + 3);
+    if ok && payload_len < block.len() {
+        patch_block_header(
+            payload_len,
+            2,
+            is_last,
+            &mut output[header_pos..header_pos + 3],
+        );
+        *state = trial_state;
+        scratch.commit_sequence_tables();
+    } else {
+        output.truncate(header_pos);
+        scratch.discard_sequence_tables();
+        emit_raw_block(block, is_last, output);
     }
 }
 
 /// フレーム全体で持ち回るエンコーダの状態。
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct FrameState {
     /// リピートオフセットはフレームを通して引き継ぐ
     /// (RFC 8878 Section 3.1.1.5: 各 Compressed_Block は直前の
     /// Compressed_Block の終了値を引き継ぐ)
     repeat_offsets: [u64; 3],
-    /// 直前に書いた Huffman テーブルの重み列 (Treeless モード判定用)。
+    /// 直前に書いた Huffman テーブルの符号表 (Treeless モード判定用)。
     /// Compressed_Literals_Block を書いたときに更新し、
     /// フレーム開始時にリセットする
-    last_tree_weights: Option<Vec<u8>>,
+    last_tree_codes: [u32; 256],
+    has_last_tree: bool,
+}
+
+impl FrameState {
+    fn last_tree_codes(&self) -> Option<&[u32; 256]> {
+        if self.has_last_tree {
+            Some(&self.last_tree_codes)
+        } else {
+            None
+        }
+    }
+
+    fn set_last_tree_codes(&mut self, codes: &[u32; 256]) {
+        self.last_tree_codes = *codes;
+        self.has_last_tree = true;
+    }
 }
 
 /// 圧縮ブロックの内容 (リテラルセクション + シーケンスセクション) を組み立てる。
 ///
-/// シーケンスが 1 つも見つからない場合は `None` を返す。
-fn build_compressed_block(
+/// シーケンスが 1 つも見つからない場合は `false` を返す。
+fn build_compressed_block_into(
     block: &[u8],
     dictionary_content: &[u8],
     frame_offset: usize,
     window_size: usize,
     state: &mut FrameState,
-) -> Option<Vec<u8>> {
-    let sequences = find_sequences(
+    scratch: &mut EncoderScratch,
+    output: &mut Vec<u8>,
+) -> bool {
+    if !find_sequences(
         block,
         dictionary_content,
         window_size,
         frame_offset,
         &mut state.repeat_offsets,
-    )?;
-    build_compressed_block_from_sequences(block, &sequences, state)
+        &mut scratch.sequences,
+    ) {
+        return false;
+    }
+    build_compressed_block_from_sequences_into(block, state, scratch, output)
 }
 
 /// シーケンス列から圧縮ブロックを組み立てる。
-fn build_compressed_block_from_sequences(
+fn build_compressed_block_from_sequences_into(
     block: &[u8],
-    sequences: &[Sequence],
     state: &mut FrameState,
-) -> Option<Vec<u8>> {
+    scratch: &mut EncoderScratch,
+    out: &mut Vec<u8>,
+) -> bool {
     // マッチで覆われないリテラルを集める。短いリテラルが多いため、
     // 16 バイト未満は固定幅でコピーし、長さを超えた分は次の書き込みで
     // 上書きする。ブロック末尾と出力容量を超える場合だけ通常のコピーにする。
-    let mut literals: Vec<u8> = Vec::with_capacity(block.len());
+    let needed = block.len() + 16;
+    if scratch.literals.len() < needed {
+        scratch.literals.resize(needed, 0);
+    }
+    let lit_buf = scratch.literals.as_mut_slice();
+    let mut lit_len = 0usize;
     let mut cursor = 0usize;
-    for sequence in sequences {
+    let block_len = block.len();
+    for sequence in &scratch.sequences {
         let start = cursor;
-        let end = start + sequence.literals_length;
+        let part_len = sequence.literals_length;
+        let end = start + part_len;
         cursor = end + sequence.match_length;
-        let part = &block[start..end];
-        match part.len() {
-            0 => {}
-            1 => literals.extend_from_slice(&part[..1]),
-            2 => literals.extend_from_slice(&part[..2]),
-            3 => literals.extend_from_slice(&part[..3]),
-            4 => literals.extend_from_slice(&part[..4]),
-            5 => literals.extend_from_slice(&part[..5]),
-            6 => literals.extend_from_slice(&part[..6]),
-            7 => literals.extend_from_slice(&part[..7]),
-            _ => literals.extend_from_slice(part),
+        if part_len > 0 {
+            if part_len <= 8 && start + 8 <= block_len {
+                let c: [u8; 8] = block[start..start + 8].try_into().expect("8 bytes");
+                lit_buf[lit_len..lit_len + 8].copy_from_slice(&c);
+            } else if part_len <= 16 && start + 16 <= block_len {
+                let c0: [u8; 8] = block[start..start + 8].try_into().expect("8 bytes");
+                let c1: [u8; 8] = block[start + 8..start + 16].try_into().expect("8 bytes");
+                lit_buf[lit_len..lit_len + 8].copy_from_slice(&c0);
+                lit_buf[lit_len + 8..lit_len + 16].copy_from_slice(&c1);
+            } else {
+                lit_buf[lit_len..lit_len + part_len].copy_from_slice(&block[start..end]);
+            }
+            lit_len += part_len;
         }
     }
-    literals.extend_from_slice(&block[cursor..]);
+    let tail_len = block_len - cursor;
+    if tail_len > 0 {
+        lit_buf[lit_len..lit_len + tail_len].copy_from_slice(&block[cursor..]);
+        lit_len += tail_len;
+    }
+    let literals = &scratch.literals[..lit_len];
 
-    let mut out = Vec::new();
     // リテラルセクション: Huffman 圧縮が有効なら使う
-    match build_huffman_plan(&literals, state.last_tree_weights.as_deref()) {
-        Some(plan) if plan.total_size() < raw_literals_section_size(literals.len()) => {
-            write_compressed_literals_section(&literals, &plan, &mut out);
+    match build_huffman_plan(literals, state.last_tree_codes()) {
+        Some(plan) if plan.total_size() < raw_literals_section_size(lit_len) => {
+            write_compressed_literals_section(literals, &plan, out);
             if plan.new_tree {
-                state.last_tree_weights = Some(plan.weights);
+                state.set_last_tree_codes(&plan.codes);
             }
         }
         _ => {
-            write_raw_literals_section(&literals, &mut out);
+            write_raw_literals_section(literals, out);
         }
     }
-    // シーケンスの作業領域を確保する前に、リテラル用の領域を返す。
-    drop(literals);
-    if !write_sequences_section(sequences, &mut out) {
-        return None;
-    }
-    Some(out)
+    write_sequences_section(scratch, out)
 }
 
 /// 見つけたマッチ (シーケンス)。
@@ -680,42 +824,41 @@ impl<'a> MatchFinder<'a> {
 /// 参照元と参照先の共通接頭辞の長さを返す。
 #[inline]
 fn common_prefix_len(input: &[u8], cand: usize, pos: usize, max_length: usize) -> usize {
-    debug_assert!(cand < pos && pos <= input.len() && max_length <= input.len() - pos);
     // 一致長を数える。オーバーラップするマッチも生メモリ比較で正しい
     // (2 つの領域が等しいことは入力自身の周期性を意味し、
     // オーバーラップするコピーの結果と一致する)
+    let a = &input[cand..cand + max_length];
+    let b = &input[pos..pos + max_length];
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
     let mut length = 0usize;
     // 8 バイトずつ比較して、長い一致をまとめて進める。
-    while length + 8 <= max_length {
-        let left = u64::from_le_bytes(
-            input[cand + length..cand + length + 8]
-                .try_into()
-                .expect("8-byte slice"),
-        );
-        let right = u64::from_le_bytes(
-            input[pos + length..pos + length + 8]
-                .try_into()
-                .expect("8-byte slice"),
-        );
-        if left == right {
-            length += 8;
-        } else {
+    for (ca, cb) in ac.iter().zip(bc.iter()) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
             // 最初に異なるバイトは特定済みなので、バイト単位で読み直さない。
-            return length + ((left ^ right).trailing_zeros() as usize) / 8;
+            return length + (diff.trailing_zeros() as usize >> 3);
         }
+        length += 8;
     }
-    while length < max_length && input[cand + length] == input[pos + length] {
+    for (&ba, &bb) in ar.iter().zip(br.iter()) {
+        if ba != bb {
+            break;
+        }
         length += 1;
     }
     length
 }
 
+const HISTORY_PRIME: u64 = 58_295_818_150_454_627;
+
 /// 辞書を使わず、フレーム全体を履歴として探索する。
 struct HistoryMatchFinder<'a> {
     input: &'a [u8],
-    /// 各バケットには直近の位置だけを保存する。未登録は u32::MAX。
+    /// 各バケットにはタグと直近の位置 (下位 24 ビット) を保存する。未登録は 0。
     slots: Vec<u32>,
     hash_shift: u32,
+    hash_mask: usize,
     window_size: usize,
 }
 
@@ -730,23 +873,27 @@ impl<'a> HistoryMatchFinder<'a> {
             .max(2);
         Self {
             input,
-            slots: vec![u32::MAX; slots],
+            slots: vec![0u32; slots],
             hash_shift: 64 - slots.ilog2(),
+            hash_mask: slots - 1,
             window_size,
         }
     }
 
     /// 参照実装の ZSTD_hash7 と同じく、下位 7 バイトを使ってバケットを選ぶ。
-    #[inline]
-    fn hash(&self, word: u64) -> usize {
-        ((word << 8).wrapping_mul(58_295_818_150_454_627) >> self.hash_shift) as usize
+    #[inline(always)]
+    fn hash_and_tag(&self, word: u64) -> (usize, u32) {
+        let h64 = (word << 8).wrapping_mul(HISTORY_PRIME);
+        let hash = ((h64 >> self.hash_shift) as usize) & self.hash_mask;
+        let tag = (((h64 >> 14) as u32) & 0xFF00_0000) | 0x0100_0000;
+        (hash, tag)
     }
 
     /// 位置 `pos` から 8 バイトを読む (ハッシュ計算用)。
     ///
     /// 呼び出し側は `pos + HISTORY_HASH_READ_SIZE <= self.input.len()` を
     /// 保証すること。探索範囲とハッシュ表の候補位置はこの条件を満たす。
-    #[inline]
+    #[inline(always)]
     fn word_at(&self, pos: usize) -> u64 {
         u64::from_le_bytes(
             *self.input[pos..]
@@ -755,17 +902,123 @@ impl<'a> HistoryMatchFinder<'a> {
         )
     }
 
+    #[inline(always)]
+    fn u32_at(&self, pos: usize) -> u32 {
+        u32::from_le_bytes(*self.input[pos..].first_chunk::<4>().expect("4 input bytes"))
+    }
+
+    #[inline(always)]
     fn insert(&mut self, pos: usize) {
         if pos + HISTORY_HASH_READ_SIZE <= self.input.len() {
             let word = self.word_at(pos);
-            let hash = self.hash(word);
-            self.slots[hash] = pos as u32;
+            let (hash, tag) = self.hash_and_tag(word);
+            self.slots[hash] = tag | (pos as u32 & 0x00FF_FFFF);
         }
+    }
+
+    #[inline(always)]
+    fn best_match_fixed(
+        input: &[u8],
+        slots: &mut [u32; 1 << HISTORY_HASH_LOG],
+        win: usize,
+        pos: usize,
+        max_length: usize,
+        repeat: usize,
+    ) -> Option<(usize, usize)> {
+        let word = u64::from_le_bytes(input[pos..pos + 8].try_into().expect("8 bytes"));
+        let w32 = word as u32;
+        let h64 = (word << 8).wrapping_mul(HISTORY_PRIME);
+        let hash = (h64 >> (64 - HISTORY_HASH_LOG)) as usize;
+        let tag = (((h64 >> 14) as u32) & 0xFF00_0000) | 0x0100_0000;
+        let entry = tag | (pos as u32 & 0x00FF_FFFF);
+        let prev = core::mem::replace(&mut slots[hash], entry);
+        let repeat_hit = repeat <= pos
+            && u32::from_le_bytes(
+                input[pos - repeat..pos - repeat + 4]
+                    .try_into()
+                    .expect("4 bytes"),
+            ) == w32;
+        let (candidate, hash_hit) = if (prev ^ entry) < 0x0100_0000 {
+            let dist = pos.wrapping_sub((prev & 0x00FF_FFFF) as usize) & 0x00FF_FFFF;
+            if dist.wrapping_sub(1) < win.min(pos) {
+                let cand = pos - dist;
+                (
+                    cand,
+                    u32::from_le_bytes(input[cand..cand + 4].try_into().expect("4 bytes")) == w32,
+                )
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        };
+        if !hash_hit && !repeat_hit {
+            return None;
+        }
+        let length = |candidate| {
+            MIN_MATCH
+                + common_prefix_len(
+                    input,
+                    candidate + MIN_MATCH,
+                    pos + MIN_MATCH,
+                    max_length - MIN_MATCH,
+                )
+        };
+        if !repeat_hit {
+            return Some((pos - candidate, length(candidate)));
+        }
+        let repeat_length = length(pos - repeat);
+        if hash_hit && candidate != pos - repeat {
+            let hash_length = length(candidate);
+            if hash_length > repeat_length + 1 {
+                return Some((pos - candidate, hash_length));
+            }
+        }
+        Some((repeat, repeat_length))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "固定長ハッシュ表による高速探索の引数"
+    )]
+    #[inline(always)]
+    fn scan_next_match_fixed(
+        input: &[u8],
+        slots: &mut [u32; 1 << HISTORY_HASH_LOG],
+        win: usize,
+        pos: &mut usize,
+        search_end: usize,
+        block_end: usize,
+        literals_start: usize,
+        r0: usize,
+        r1: usize,
+    ) -> Option<(usize, usize)> {
+        if input.len() < 8 || search_end < MIN_MATCH {
+            return None;
+        }
+        let limit = (search_end - MIN_MATCH).min(input.len() - 8);
+        let mut p = *pos;
+        if p <= limit {
+            if let Some(m) = Self::best_match_fixed(input, slots, win, p, block_end - p, r1) {
+                *pos = p;
+                return Some(m);
+            }
+            p += 1;
+        }
+        while p <= limit {
+            if let Some(m) = Self::best_match_fixed(input, slots, win, p, block_end - p, r0) {
+                *pos = p;
+                return Some(m);
+            }
+            // マッチの直後は密に探索し、不一致が続くと探索間隔を広げる。
+            p += 1 + ((p - literals_start) >> 7);
+        }
+        *pos = p;
+        None
     }
 
     /// ハッシュ候補とリピート候補の先頭 4 バイトを先に照合し、
     /// 合った候補だけブロック終端までの一致長を調べる。
-    #[inline]
     fn best_match(
         &mut self,
         pos: usize,
@@ -773,15 +1026,22 @@ impl<'a> HistoryMatchFinder<'a> {
         repeat: usize,
     ) -> Option<(usize, usize)> {
         let word = self.word_at(pos);
-        let hash = self.hash(word);
-        let candidate = core::mem::replace(&mut self.slots[hash], pos as u32) as usize;
-        let hash_hit = candidate < pos
-            && candidate >= pos.saturating_sub(self.window_size)
-            && self.word_at(candidate) as u32 == word as u32;
-        let repeat_hit = repeat != 0
-            && repeat <= self.window_size
-            && repeat <= pos
-            && self.word_at(pos - repeat) as u32 == word as u32;
+        let w32 = word as u32;
+        let (hash, tag) = self.hash_and_tag(word);
+        let entry = tag | (pos as u32 & 0x00FF_FFFF);
+        let prev = core::mem::replace(&mut self.slots[hash], entry);
+        let repeat_hit = repeat <= pos && self.u32_at(pos - repeat) == w32;
+        let (candidate, hash_hit) = if (prev ^ entry) < 0x0100_0000 {
+            let dist = pos.wrapping_sub((prev & 0x00FF_FFFF) as usize) & 0x00FF_FFFF;
+            if dist > 0 && dist <= self.window_size && dist <= pos {
+                let cand = pos - dist;
+                (cand, self.u32_at(cand) == w32)
+            } else {
+                (0, false)
+            }
+        } else {
+            (0, false)
+        };
         if !hash_hit && !repeat_hit {
             return None;
         }
@@ -807,6 +1067,35 @@ impl<'a> HistoryMatchFinder<'a> {
         }
         Some((repeat, repeat_length))
     }
+
+    fn scan_next_match(
+        &mut self,
+        pos: &mut usize,
+        search_end: usize,
+        block_end: usize,
+        literals_start: usize,
+        r0: usize,
+        r1: usize,
+    ) -> Option<(usize, usize)> {
+        let mut p = *pos;
+        if p + MIN_MATCH <= search_end {
+            if let Some(m) = self.best_match(p, block_end - p, r1) {
+                *pos = p;
+                return Some(m);
+            }
+            p += 1;
+        }
+        while p + MIN_MATCH <= search_end {
+            if let Some(m) = self.best_match(p, block_end - p, r0) {
+                *pos = p;
+                return Some(m);
+            }
+            // マッチの直後は密に探索し、不一致が続くと探索間隔を広げる。
+            p += 1 + ((p - literals_start) >> 7);
+        }
+        *pos = p;
+        None
+    }
 }
 
 /// ブロック内のシーケンス列を貪欲マッチングで求める。
@@ -819,7 +1108,9 @@ fn find_sequences(
     window_size: usize,
     frame_offset: usize,
     repeat_offsets: &mut [u64; 3],
-) -> Option<Vec<Sequence>> {
+    sequences: &mut Vec<Sequence>,
+) -> bool {
+    sequences.clear();
     // 辞書内容 + ブロックを 1 つの入力として扱う。
     // 辞書がない場合はブロックをそのまま参照し、ブロックごとのコピーを避ける。
     let mut input_with_dictionary;
@@ -841,7 +1132,6 @@ fn find_sequences(
         finder.insert(pos);
     }
 
-    let mut sequences: Vec<Sequence> = Vec::new();
     // 未処理リテラルの開始位置
     let mut literals_start = block_start;
     let mut pos = block_start;
@@ -855,19 +1145,23 @@ fn find_sequences(
                 // 先頭基準に直す。デコーダはフレームの展開位置から距離を数える
                 // ため、ブロックがフレーム先頭でないときはその分だけ距離が
                 // 大きくなる (RFC 8878 Section 5: 辞書はフレームの直前の過去)。
-                let frame_distance = if pos - distance < dictionary_len {
-                    distance.checked_add(frame_offset)?
+                let Some(frame_distance) = (if pos - distance < dictionary_len {
+                    distance.checked_add(frame_offset)
                 } else {
-                    distance
+                    Some(distance)
+                }) else {
+                    return false;
+                };
+                let Ok(offset_value) = u32::try_from(resolve_repeat(
+                    frame_distance as u64,
+                    pos == literals_start,
+                    repeat_offsets,
+                )) else {
+                    return false;
                 };
                 sequences.push(Sequence {
                     literals_length: pos - literals_start,
-                    offset_value: u32::try_from(resolve_repeat(
-                        frame_distance as u64,
-                        pos == literals_start,
-                        repeat_offsets,
-                    ))
-                    .ok()?,
+                    offset_value,
                     match_length: length,
                 });
                 // マッチ範囲をハッシュテーブルに登録する。
@@ -892,10 +1186,151 @@ fn find_sequences(
             }
         }
     }
-    if sequences.is_empty() {
+    !sequences.is_empty()
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "小サイズ表向けフォールバック経路の引数"
+)]
+fn find_and_collect_history_small(
+    block: &[u8],
+    block_start: usize,
+    finder: &mut HistoryMatchFinder<'_>,
+    repeat_offsets: &mut [u64; 3],
+    scratch: &mut EncoderScratch,
+    ll_counts: &mut [u32; 36],
+    of_counts: &mut [u32; 32],
+    ml_counts: &mut [u32; 53],
+) -> Option<usize> {
+    scratch.codes.clear();
+    let needed = block.len();
+    if scratch.literals.len() < needed {
+        scratch.literals.resize(needed, 0);
+    }
+    let lit_buf = scratch.literals.as_mut_slice();
+    let mut lit_len = 0usize;
+    let input_len = finder.input.len();
+    let block_end = block_start + block.len();
+    // マッチはブロック内に収めるが、ハッシュはフレーム末尾まで読み出せる。
+    let search_end = block_end.min(input_len.saturating_sub(HISTORY_HASH_READ_SIZE - MIN_MATCH));
+    let mut literals_start = block_start;
+    let mut pos = block_start;
+    let mut r0 = repeat_offsets[0] as u32;
+    let mut r1 = repeat_offsets[1] as u32;
+    let mut r2 = repeat_offsets[2] as u32;
+    while let Some((distance, length)) = finder.scan_next_match(
+        &mut pos,
+        search_end,
+        block_end,
+        literals_start,
+        r0 as usize,
+        r1 as usize,
+    ) {
+        let mut match_start = pos;
+        while match_start > literals_start
+            && match_start > distance
+            && finder.input[match_start - 1] == finder.input[match_start - distance - 1]
+        {
+            match_start -= 1;
+        }
+        let literals_length = match_start - literals_start;
+        if literals_length > 0 {
+            lit_buf[lit_len..lit_len + literals_length]
+                .copy_from_slice(&finder.input[literals_start..match_start]);
+            lit_len += literals_length;
+        }
+        let dist_u32 = distance as u32;
+        let offset_value = if literals_length != 0 {
+            if dist_u32 == r0 {
+                1
+            } else if dist_u32 == r1 {
+                r1 = r0;
+                r0 = dist_u32;
+                2
+            } else if dist_u32 == r2 {
+                r2 = r1;
+                r1 = r0;
+                r0 = dist_u32;
+                3
+            } else {
+                r2 = r1;
+                r1 = r0;
+                r0 = dist_u32;
+                dist_u32.checked_add(3)?
+            }
+        } else if dist_u32 == r1 {
+            r1 = r0;
+            r0 = dist_u32;
+            1
+        } else if dist_u32 == r2 {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            2
+        } else if r0 >= 2 && dist_u32 == r0 - 1 {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            3
+        } else {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            dist_u32.checked_add(3)?
+        };
+        let match_length = (length + (pos - match_start)) as u32;
+        let of_code = 31 - offset_value.leading_zeros();
+        let of_extra = u64::from(offset_value - (1u32 << of_code));
+        let (ll_code, ll_extra) = literals_length_code(literals_length as u32);
+        let (ml_code, ml_extra) = match_length_code(match_length);
+        let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
+        let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
+        let extras = u64::from(ll_extra)
+            | (u64::from(ml_extra) << ll_extra_bits)
+            | (of_extra << (ll_extra_bits + ml_extra_bits));
+        let extra_bits = (ll_extra_bits + ml_extra_bits + of_code) as u8;
+        scratch.codes.push(SequenceCode {
+            ll: ll_code,
+            of: of_code as u8,
+            ml: ml_code,
+            extras,
+            extra_bits,
+        });
+        ll_counts[usize::from(ll_code)] += 1;
+        of_counts[usize::from(of_code as u8)] += 1;
+        ml_counts[usize::from(ml_code)] += 1;
+        if length > 6 {
+            for offset in [1, 2, 3, 4, length - 2, length - 1] {
+                finder.insert(pos + offset);
+            }
+        } else {
+            for offset in 1..length {
+                finder.insert(pos + offset);
+            }
+        }
+        pos += length;
+        literals_start = pos;
+    }
+    repeat_offsets[0] = u64::from(r0);
+    repeat_offsets[1] = u64::from(r1);
+    repeat_offsets[2] = u64::from(r2);
+    while pos < block_end {
+        finder.insert(pos);
+        pos += 1;
+    }
+    if scratch.codes.is_empty() {
         return None;
     }
-    Some(sequences)
+    let tail_len = block_end - literals_start;
+    if tail_len > 0 {
+        lit_buf[lit_len..lit_len + tail_len]
+            .copy_from_slice(&finder.input[literals_start..block_end]);
+        lit_len += tail_len;
+    }
+    Some(lit_len)
 }
 
 /// ブロックをまたぐ履歴を参照してシーケンス列を求める。
@@ -904,82 +1339,239 @@ fn find_sequences(
 /// ハッシュ表に登録済みである。`block_start` は入力全体でのブロック先頭位置。
 ///
 /// ブロック末の未登録位置も、次のブロックから参照できるように登録する。
-fn find_sequences_history(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "シーケンスとリテラルを同時収集する引数"
+)]
+fn find_and_collect_history(
     block: &[u8],
     block_start: usize,
     finder: &mut HistoryMatchFinder<'_>,
     repeat_offsets: &mut [u64; 3],
-) -> Option<Vec<Sequence>> {
+    scratch: &mut EncoderScratch,
+    ll_counts: &mut [u32; 36],
+    of_counts: &mut [u32; 32],
+    ml_counts: &mut [u32; 53],
+) -> Option<usize> {
+    let Ok(slots) = <&mut [u32; 1 << HISTORY_HASH_LOG]>::try_from(finder.slots.as_mut_slice())
+    else {
+        return find_and_collect_history_small(
+            block,
+            block_start,
+            finder,
+            repeat_offsets,
+            scratch,
+            ll_counts,
+            of_counts,
+            ml_counts,
+        );
+    };
+    scratch.codes.clear();
+    let needed = block.len() + 16;
+    if scratch.literals.len() < needed {
+        scratch.literals.resize(needed, 0);
+    }
+    let mut lit_out = &mut scratch.literals[..needed];
+    let input = finder.input;
+    let input_len = input.len();
+    let win = finder.window_size;
     let block_end = block_start + block.len();
     // マッチはブロック内に収めるが、ハッシュはフレーム末尾まで読み出せる。
-    let search_end = block_end.min(
-        finder
-            .input
-            .len()
-            .saturating_sub(HISTORY_HASH_READ_SIZE - MIN_MATCH),
-    );
-    let mut sequences: Vec<Sequence> = Vec::new();
+    let search_end = block_end.min(input_len.saturating_sub(HISTORY_HASH_READ_SIZE - MIN_MATCH));
     let mut literals_start = block_start;
     let mut pos = block_start;
-    while pos + MIN_MATCH <= search_end {
-        // マッチはブロックの終端を超えて伸ばせない
-        let max_length = block_end - pos;
-        let repeat_distance = repeat_offsets[usize::from(pos == literals_start)] as usize;
-        let selected = finder.best_match(pos, max_length, repeat_distance);
-        match selected {
-            Some((distance, length)) => {
-                // 同じ距離のまま、まだ消費していないリテラルをマッチに取り込む。
-                let mut match_start = pos;
-                while match_start > literals_start
-                    && match_start > distance
-                    && finder.input[match_start - 1] == finder.input[match_start - distance - 1]
-                {
-                    match_start -= 1;
-                }
-                let literals_length = match_start - literals_start;
-                // 後方延長でリテラル長が 0 になることがある。延長後の長さで
-                // 距離を一度だけ符号化する。状態は圧縮ブロック採用時に確定する。
-                let offset_value = u32::try_from(resolve_repeat(
-                    distance as u64,
-                    literals_length == 0,
-                    repeat_offsets,
-                ))
-                .ok()?;
-                sequences.push(Sequence {
-                    literals_length,
-                    offset_value,
-                    match_length: length + (pos - match_start),
-                });
-                // pos は探索時に登録済み。両端だけを位置順に登録し、次の探索に
-                // 近い候補を残す。短いマッチでは両端が重なるので全体を 1 回辿る。
-                if length > 6 {
-                    for offset in [1, 2, 3, 4, length - 2, length - 1] {
-                        finder.insert(pos + offset);
-                    }
-                } else {
-                    for offset in 1..length {
-                        finder.insert(pos + offset);
-                    }
-                }
-                pos += length;
-                literals_start = pos;
+    let mut r0 = repeat_offsets[0] as u32;
+    let mut r1 = repeat_offsets[1] as u32;
+    let mut r2 = repeat_offsets[2] as u32;
+    while let Some((distance, length)) = HistoryMatchFinder::scan_next_match_fixed(
+        input,
+        slots,
+        win,
+        &mut pos,
+        search_end,
+        block_end,
+        literals_start,
+        r0 as usize,
+        r1 as usize,
+    ) {
+        // 同じ距離のまま、まだ消費していないリテラルをマッチに取り込む。
+        let mut match_start = pos;
+        let back_limit = literals_start.max(distance);
+        while match_start > back_limit
+            && input[match_start - 1] == input[match_start - distance - 1]
+        {
+            match_start -= 1;
+        }
+        let literals_length = match_start - literals_start;
+        if literals_length <= 16 && literals_start + 16 <= input_len && lit_out.len() >= 16 {
+            let c: [u8; 16] = input[literals_start..literals_start + 16]
+                .try_into()
+                .expect("16 bytes");
+            lit_out[..16].copy_from_slice(&c);
+            lit_out = &mut lit_out[literals_length..];
+        } else if literals_length > 0 {
+            lit_out[..literals_length].copy_from_slice(&input[literals_start..match_start]);
+            lit_out = &mut lit_out[literals_length..];
+        }
+        // 後方延長でリテラル長が 0 になることがある。延長後の長さで
+        // 距離を一度だけ符号化する。状態は圧縮ブロック採用時に確定する。
+        let dist_u32 = distance as u32;
+        let offset_value = if literals_length != 0 {
+            if dist_u32 == r0 {
+                1
+            } else if dist_u32 == r1 {
+                r1 = r0;
+                r0 = dist_u32;
+                2
+            } else if dist_u32 == r2 {
+                r2 = r1;
+                r1 = r0;
+                r0 = dist_u32;
+                3
+            } else {
+                r2 = r1;
+                r1 = r0;
+                r0 = dist_u32;
+                dist_u32.checked_add(3)?
             }
-            None => {
-                // マッチの直後は密に探索し、不一致が続くと探索間隔を広げる。
-                pos += 1 + ((pos - literals_start) >> 7);
+        } else if dist_u32 == r1 {
+            r1 = r0;
+            r0 = dist_u32;
+            1
+        } else if dist_u32 == r2 {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            2
+        } else if r0 >= 2 && dist_u32 == r0 - 1 {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            3
+        } else {
+            r2 = r1;
+            r1 = r0;
+            r0 = dist_u32;
+            dist_u32.checked_add(3)?
+        };
+        let match_length = (length + (pos - match_start)) as u32;
+        let of_code = 31 - offset_value.leading_zeros();
+        let of_extra = u64::from(offset_value - (1u32 << of_code));
+        let (ll_code, ml_code, extras, extra_bits) = if literals_length < 16 && match_length <= 34 {
+            (
+                literals_length as u8,
+                (match_length - 3) as u8,
+                of_extra,
+                of_code as u8,
+            )
+        } else {
+            let (ll_code, ll_extra) = literals_length_code(literals_length as u32);
+            let (ml_code, ml_extra) = match_length_code(match_length);
+            let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
+            let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
+            (
+                ll_code,
+                ml_code,
+                u64::from(ll_extra)
+                    | (u64::from(ml_extra) << ll_extra_bits)
+                    | (of_extra << (ll_extra_bits + ml_extra_bits)),
+                (ll_extra_bits + ml_extra_bits + of_code) as u8,
+            )
+        };
+        scratch.codes.push(SequenceCode {
+            ll: ll_code,
+            of: of_code as u8,
+            ml: ml_code,
+            extras,
+            extra_bits,
+        });
+        ll_counts[usize::from(ll_code)] += 1;
+        of_counts[usize::from(of_code as u8)] += 1;
+        ml_counts[usize::from(ml_code)] += 1;
+        // pos は探索時に登録済み。両端だけを位置順に登録し、次の探索に
+        // 近い候補を残す。短いマッチでは両端が重なるので全体を 1 回辿る。
+        if pos + length + 7 <= input_len {
+            let s = &input[pos..pos + length + 7];
+            let mut ins_w = |p: usize, w: u64| {
+                let h64 = (w << 8).wrapping_mul(HISTORY_PRIME);
+                let hash = (h64 >> (64 - HISTORY_HASH_LOG)) as usize;
+                let tag = (((h64 >> 14) as u32) & 0xFF00_0000) | 0x0100_0000;
+                slots[hash] = tag | (p as u32 & 0x00FF_FFFF);
+            };
+            if length > 6 {
+                ins_w(
+                    pos + 1,
+                    u64::from_le_bytes(s[1..9].try_into().expect("8 bytes")),
+                );
+                ins_w(
+                    pos + 2,
+                    u64::from_le_bytes(s[2..10].try_into().expect("8 bytes")),
+                );
+                ins_w(
+                    pos + 3,
+                    u64::from_le_bytes(s[3..11].try_into().expect("8 bytes")),
+                );
+                ins_w(
+                    pos + 4,
+                    u64::from_le_bytes(s[4..12].try_into().expect("8 bytes")),
+                );
+                ins_w(
+                    pos + length - 2,
+                    u64::from_le_bytes(s[length - 2..length + 6].try_into().expect("8 bytes")),
+                );
+                ins_w(
+                    pos + length - 1,
+                    u64::from_le_bytes(s[length - 1..length + 7].try_into().expect("8 bytes")),
+                );
+            } else {
+                for offset in 1..length {
+                    ins_w(
+                        pos + offset,
+                        u64::from_le_bytes(s[offset..offset + 8].try_into().expect("8 bytes")),
+                    );
+                }
+            }
+        } else {
+            let mut ins = |p: usize| {
+                if p + HISTORY_HASH_READ_SIZE <= input_len {
+                    let w = u64::from_le_bytes(input[p..p + 8].try_into().expect("8 bytes"));
+                    let h64 = (w << 8).wrapping_mul(HISTORY_PRIME);
+                    let hash = (h64 >> (64 - HISTORY_HASH_LOG)) as usize;
+                    let tag = (((h64 >> 14) as u32) & 0xFF00_0000) | 0x0100_0000;
+                    slots[hash] = tag | (p as u32 & 0x00FF_FFFF);
+                }
+            };
+            if length > 6 {
+                for offset in [1, 2, 3, 4, length - 2, length - 1] {
+                    ins(pos + offset);
+                }
+            } else {
+                for offset in 1..length {
+                    ins(pos + offset);
+                }
             }
         }
+        pos += length;
+        literals_start = pos;
     }
+    repeat_offsets[0] = u64::from(r0);
+    repeat_offsets[1] = u64::from(r1);
+    repeat_offsets[2] = u64::from(r2);
     // ブロック末の未登録位置を、次ブロックの履歴として登録する。
     // ループを抜けた時点の pos はまだ未登録である。
     while pos < block_end {
         finder.insert(pos);
         pos += 1;
     }
-    if sequences.is_empty() {
+    if scratch.codes.is_empty() {
         return None;
     }
-    Some(sequences)
+    let tail_len = block_end - literals_start;
+    if tail_len > 0 {
+        lit_out[..tail_len].copy_from_slice(&input[literals_start..block_end]);
+        lit_out = &mut lit_out[tail_len..];
+    }
+    Some(needed - lit_out.len())
 }
 
 /// Huffman コード長の上限 (RFC 8878 Section 4.2.1)。
@@ -990,10 +1582,8 @@ const FOUR_STREAMS_MIN_LITERALS: usize = 256;
 
 /// Huffman 符号化したリテラルセクションの計画。
 struct HuffmanPlan {
-    /// シンボルごとの重み (0 は不在)。長さ = 最後の present シンボル + 1
-    weights: Vec<u8>,
-    /// シンボルごとの (コード値, ビット数)
-    codes: Vec<(u32, u8)>,
+    /// シンボルごとのパック済み符号 ((コード値 << 8) | ビット数)
+    codes: [u32; 256],
     /// テーブル記述を新たに書くか (false なら Treeless モード)
     new_tree: bool,
     /// テーブル記述のバイト列 (Treeless モードでは None)
@@ -1001,7 +1591,8 @@ struct HuffmanPlan {
     /// 4 ストリーム形式かどうか
     four_streams: bool,
     /// 各ストリームの (シンボル数, ビットストリームのバイト数)
-    streams: Vec<(usize, usize)>,
+    streams: [(usize, usize); 4],
+    stream_count: usize,
     /// セクション全体のバイト数 (ヘッダ含む)
     total_size: usize,
 }
@@ -1027,7 +1618,8 @@ const HUFFMAN_MAX_NODES: usize = 511;
 /// 同一頻度のときの優先順位は「葉 (シンボル昇順) → 内部ノード (生成順)」
 /// で、アリーナ方式 + 二分ヒープで `(頻度, 生成順)` を比較した場合と
 /// 同じ木になる。
-fn build_huffman_depths(counts: &[u32; 256]) -> ([u8; 256], u8) {
+/// 最大深度が `max_table_log` を超える場合は長さ制限再均衡を行う。
+fn build_huffman_depths_limited(counts: &[u32; 256], max_table_log: u8) -> ([u8; 256], u8) {
     // 葉を (頻度, シンボル) 昇順に並べる。頻度は 32 ビット、シンボルは
     // 8 ビットなので 1 個の u64 に詰めて比較できる。
     let mut leaves = [0u64; 256];
@@ -1042,12 +1634,21 @@ fn build_huffman_depths(counts: &[u32; 256]) -> ([u8; 256], u8) {
         // 葉が 1 個以下では木を作れない (呼び出し側で除外されている)
         return ([0u8; 256], 0);
     }
-    leaves[..leaf_count].sort_unstable();
+    for gap in [121usize, 40, 13, 4, 1] {
+        for i in gap..leaf_count {
+            let v = leaves[i];
+            let mut j = i;
+            while j >= gap && leaves[j - gap] > v {
+                leaves[j] = leaves[j - gap];
+                j -= gap;
+            }
+            leaves[j] = v;
+        }
+    }
 
     // 内部ノードの頻度 (生成順)
     let mut internal_counts = [0u32; 256];
     let mut internal_count = 0usize;
-
     // ノード配列: 葉が 0..leaf_count、内部ノードがその後に生成順で並ぶ。
     // 親の添字だけを保持する。根は u16::MAX (親なし)。
     let mut parents = [u16::MAX; HUFFMAN_MAX_NODES];
@@ -1095,18 +1696,71 @@ fn build_huffman_depths(counts: &[u32; 256]) -> ([u8; 256], u8) {
     // 親の添字は常に子より大きいので、添字の大きい方から処理すれば
     // 1 回の走査で各ノードの根からの深さが求まる。
     let mut node_depths = [0u8; HUFFMAN_MAX_NODES];
-    let mut max_depth = 0u8;
     for index in (0..node_total).rev() {
         let parent = parents[index];
         if parent != u16::MAX {
             node_depths[index] = node_depths[usize::from(parent)] + 1;
         }
     }
+
+    let mut max_depth = 0u8;
+    for &d in &node_depths[..leaf_count] {
+        max_depth = max_depth.max(d);
+    }
+
+    if max_depth > max_table_log {
+        let limit = max_table_log;
+        let target = 1i32 << limit;
+        let mut kraft = 0i32;
+        for d in &mut node_depths[..leaf_count] {
+            if *d > limit {
+                *d = limit;
+            }
+            kraft += 1i32 << (limit - *d);
+        }
+        let mut excess = kraft - target;
+        if excess > 0 {
+            for d in &mut node_depths[..leaf_count] {
+                while *d < limit && excess > 0 {
+                    *d += 1;
+                    excess -= 1i32 << (limit - *d);
+                }
+                if excess <= 0 {
+                    break;
+                }
+            }
+        }
+        if excess < 0 {
+            let mut shortage = (-excess) as u32;
+            while shortage > 0 {
+                let max_shift = 31 - shortage.leading_zeros();
+                let min_d = limit - (max_shift as u8);
+                for index in (0..leaf_count).rev() {
+                    let d = node_depths[index];
+                    if d >= min_d {
+                        let gain = 1u32 << (limit - d);
+                        node_depths[index] = d - 1;
+                        shortage -= gain;
+                        break;
+                    }
+                }
+            }
+        }
+        max_depth = limit;
+    }
+
+    debug_assert_eq!(
+        node_depths[..leaf_count]
+            .iter()
+            .map(|&d| 1u32 << (max_depth - d))
+            .sum::<u32>(),
+        1u32 << max_depth
+    );
+
     let mut depths = [0u8; 256];
     for index in 0..leaf_count {
         let symbol = (leaves[index] & 0xFF) as u8;
         depths[usize::from(symbol)] = node_depths[index];
-        max_depth = max_depth.max(node_depths[index]);
     }
     (depths, max_depth)
 }
@@ -1123,9 +1777,8 @@ pub struct HuffmanEncoding {
 
 /// 頻度表からコード長上限を満たす Huffman 重みと canonical 符号を作る。
 ///
-/// 最大深度が `max_table_log` を超えるときは頻度を半分に丸めながら
-/// 構築し直す (シンプルで常に有効な木が得られる方法)。
-/// 参照実装の HUF_setMaxHeight (深度上限後の再均衡) は使わない。
+/// 最大深度が `max_table_log` を超えるときは Kraft 和に基づく
+/// 長さ制限再均衡で `max_table_log` 以下に収める。
 pub fn build_huffman_table(counts: &[u32; 256], max_table_log: u8) -> Option<HuffmanEncoding> {
     let present = counts.iter().filter(|&&c| c > 0).count();
     if present < 2 {
@@ -1133,25 +1786,13 @@ pub fn build_huffman_table(counts: &[u32; 256], max_table_log: u8) -> Option<Huf
         return None;
     }
     // 表せる深さの範囲と、シンボル数を表すのに必要な最小の深さを検査する。
-    // これを満たさないと頻度を半減しても木が浅くならず、ループが終わらない。
+    // これを満たさないと完全な木を max_table_log 以下に収められない。
     let min_depth = (usize::BITS - (present - 1).leading_zeros()) as u8;
     if !(5..=MAX_CODE_LENGTH).contains(&max_table_log) || max_table_log < min_depth {
         return None;
     }
 
-    let mut adjusted = *counts;
-    let (depths, max_bits) = loop {
-        let (depths, max_bits) = build_huffman_depths(&adjusted);
-        if max_bits <= max_table_log {
-            break (depths, max_bits);
-        }
-        // 出現シンボルの頻度を半分に丸めて (最低 1 を維持して) 構築し直す
-        for count in adjusted.iter_mut() {
-            if *count > 1 {
-                *count = count.div_ceil(2);
-            }
-        }
-    };
+    let (depths, max_bits) = build_huffman_depths_limited(counts, max_table_log);
 
     // 重みへの変換 (RFC 8878 Section 4.2.1: Weight = Max_Number_of_Bits + 1 - Number_of_Bits)
     let last_present = (0..256)
@@ -1160,7 +1801,7 @@ pub fn build_huffman_table(counts: &[u32; 256], max_table_log: u8) -> Option<Huf
         .expect("present is at least 2");
     let mut weights = vec![0u8; last_present + 1];
     for symbol in 0..=last_present {
-        if adjusted[symbol] > 0 {
+        if counts[symbol] > 0 {
             weights[symbol] = max_bits + 1 - depths[symbol];
         }
     }
@@ -1211,21 +1852,101 @@ fn raw_literals_section_size(regenerated: usize) -> usize {
     header + regenerated
 }
 
+/// 各ストリームのビット数とバイト数を正確に計算する。
+fn measure_huffman_streams(
+    four_streams: bool,
+    max_symbol: usize,
+    counts: &[u32; 256],
+    stream_counts: &[[u32; 256]; 4],
+    stream_lens: &[usize; 4],
+    packed_codes: &[u32; 256],
+) -> ([(usize, usize); 4], usize) {
+    let mut streams = [(0usize, 0usize); 4];
+    let mut streams_size = 0usize;
+    if four_streams {
+        for s in 0..4 {
+            let mut bits = 0u64;
+            let sc = &stream_counts[s];
+            for sym in 0..=max_symbol {
+                bits += u64::from(sc[sym]) * u64::from(packed_codes[sym] & 0xFF);
+            }
+            // 終端 1 ビットを含めてバイト境界に切り上げる
+            let bytes = (bits + 1).div_ceil(8) as usize;
+            streams[s] = (stream_lens[s], bytes);
+            streams_size += bytes;
+        }
+    } else {
+        let mut bits = 0u64;
+        for sym in 0..=max_symbol {
+            bits += u64::from(counts[sym]) * u64::from(packed_codes[sym] & 0xFF);
+        }
+        // 終端 1 ビットを含めてバイト境界に切り上げる
+        let bytes = (bits + 1).div_ceil(8) as usize;
+        streams[0] = (stream_lens[0], bytes);
+        streams_size = bytes;
+    }
+    (streams, streams_size)
+}
+
 /// リテラルを Huffman 圧縮する計画を立てる。
 ///
 /// Huffman が使えない・得にならない場合は `None` を返す。
-/// `last_tree_weights` は直前のブロックの Huffman テーブルの重み列で、
-/// 同一なら Treeless モードとして計画する。
-fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Option<HuffmanPlan> {
+/// `last_tree_codes` は直前のブロックの Huffman 符号表で、
+/// 再利用するほうが有利な場合は Treeless モードとして計画する。
+fn build_huffman_plan(
+    literals: &[u8],
+    last_tree_codes: Option<&[u32; 256]>,
+) -> Option<HuffmanPlan> {
     if literals.is_empty() {
         return None;
     }
 
+    // ストリーム構成 (参照実装 ZSTD_compressLiterals と同じ 256 の閾値)
+    let four_streams = literals.len() >= FOUR_STREAMS_MIN_LITERALS;
     // 頻度表を作る
     let mut counts = [0u32; 256];
-    for &byte in literals {
-        counts[usize::from(byte)] += 1;
-    }
+    let mut stream_counts = [[0u32; 256]; 4];
+    let mut stream_lens = [0usize; 4];
+    let stream_count = if four_streams {
+        let chunk = literals.len().div_ceil(4);
+        stream_lens = [chunk, chunk, chunk, literals.len() - chunk * 3];
+        let mut cursor = 0usize;
+        for s in 0..4 {
+            let slice = &literals[cursor..cursor + stream_lens[s]];
+            let sc = &mut stream_counts[s];
+            let mut c1 = [0u32; 256];
+            let mut c2 = [0u32; 256];
+            let mut c3 = [0u32; 256];
+            let (chunks, rem) = slice.as_chunks::<4>();
+            for &[b0, b1, b2, b3] in chunks {
+                sc[usize::from(b0)] += 1;
+                c1[usize::from(b1)] += 1;
+                c2[usize::from(b2)] += 1;
+                c3[usize::from(b3)] += 1;
+            }
+            for &byte in rem {
+                sc[usize::from(byte)] += 1;
+            }
+            for i in 0..256 {
+                sc[i] += c1[i] + c2[i] + c3[i];
+            }
+            cursor += stream_lens[s];
+        }
+        for i in 0..256 {
+            counts[i] = stream_counts[0][i]
+                + stream_counts[1][i]
+                + stream_counts[2][i]
+                + stream_counts[3][i];
+        }
+        4
+    } else {
+        stream_lens[0] = literals.len();
+        for &byte in literals {
+            counts[usize::from(byte)] += 1;
+        }
+        1
+    };
+
     let largest = counts.iter().copied().max().expect("counts are not empty");
     let len = literals.len() as u32;
     // 単一シンボルのランは別の手段 (RLE) が最適なので Huffman は使わない
@@ -1238,11 +1959,31 @@ fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Opti
         return None;
     }
 
-    // テーブルログの決定 (参照実装 HUF_optimalTableLog の安価な評価と同じ式)
     let max_symbol = (0..256)
         .rev()
         .find(|&s| counts[s] > 0)
         .expect("counts are not empty");
+
+    let jump_size = if four_streams { 6 } else { 0 };
+    let header_size = literals_header_size(literals.len());
+
+    let prev_candidate = last_tree_codes.and_then(|prev_codes| {
+        for sym in 0..=max_symbol {
+            if counts[sym] > 0 && (prev_codes[sym] & 0xFF) == 0 {
+                return None;
+            }
+        }
+        Some(measure_huffman_streams(
+            four_streams,
+            max_symbol,
+            &counts,
+            &stream_counts,
+            &stream_lens,
+            prev_codes,
+        ))
+    });
+
+    // テーブルログの決定 (参照実装 HUF_optimalTableLog の安価な評価と同じ式)
     let len_u32 = literals.len() as u32;
     let max_bits_src = 31 - (len_u32 - 1).leading_zeros();
     let max_bits_src = max_bits_src.saturating_sub(1);
@@ -1254,8 +1995,48 @@ fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Opti
         .max(min_bits)
         .clamp(5, u32::from(MAX_CODE_LENGTH)) as u8;
 
-    // 木を構築する (深度上限を満たすまで頻度を半減してやり直す)
-    let encoding = build_huffman_table(&counts, table_log)?;
+    // 木を構築する (深度上限を満たすよう長さ制限再均衡を行う)
+    let Some(encoding) = build_huffman_table(&counts, table_log) else {
+        let (prev_streams, prev_streams_size) = prev_candidate?;
+        let prev_codes = *last_tree_codes.expect("prev_candidate implies last_tree_codes");
+        return Some(HuffmanPlan {
+            codes: prev_codes,
+            new_tree: false,
+            tree_description: None,
+            four_streams,
+            streams: prev_streams,
+            stream_count,
+            total_size: header_size + jump_size + prev_streams_size,
+        });
+    };
+
+    let mut packed_codes = [0u32; 256];
+    for (sym, &(code, nb)) in encoding.codes.iter().enumerate() {
+        packed_codes[sym] = (code << 8) | u32::from(nb);
+    }
+    let (new_streams, new_streams_size) = measure_huffman_streams(
+        four_streams,
+        max_symbol,
+        &counts,
+        &stream_counts,
+        &stream_lens,
+        &packed_codes,
+    );
+
+    if let Some((prev_streams, prev_streams_size)) = prev_candidate
+        && prev_streams_size <= new_streams_size + 2
+    {
+        let prev_codes = *last_tree_codes.expect("prev_candidate implies last_tree_codes");
+        return Some(HuffmanPlan {
+            codes: prev_codes,
+            new_tree: false,
+            tree_description: None,
+            four_streams,
+            streams: prev_streams,
+            stream_count,
+            total_size: header_size + jump_size + prev_streams_size,
+        });
+    }
 
     // テーブル記述を組み立てる (4 ビット直接表現または FSE 圧縮重み)
     // 明示する重みは「最後の present シンボルの手前」まで
@@ -1279,59 +2060,51 @@ fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Opti
             }
             Some(description)
         }
-        // 直接表現が使えず FSE 圧縮も条件を満たさないなら Huffman を諦める
+        // 直接表現が使えず FSE 圧縮も条件を満たさないなら新テーブル記述を諦める
         _ => None,
-    }?;
-
-    // ストリーム構成 (参照実装 ZSTD_compressLiterals と同じ 256 の閾値)
-    let four_streams = literals.len() >= FOUR_STREAMS_MIN_LITERALS;
-
-    // 各ストリームのビット数とバイト数を正確に計算する
-    let chunk = if four_streams {
-        literals.len().div_ceil(4)
-    } else {
-        literals.len()
     };
-    let mut streams: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = 0usize;
-    let stream_count = if four_streams { 4 } else { 1 };
-    for stream_index in 0..stream_count {
-        let count = if stream_index < 3 && four_streams {
-            chunk
-        } else {
-            literals.len() - cursor
-        };
-        let mut bits = 0u64;
-        for &byte in &literals[cursor..cursor + count] {
-            bits += u64::from(encoding.codes[usize::from(byte)].1);
-        }
-        // 終端 1 ビットを含めてバイト境界に切り上げる
-        let bytes = (bits + 1).div_ceil(8);
-        streams.push((count, bytes as usize));
-        cursor += count;
-    }
+
+    let Some(tree_description) = tree_description else {
+        let (prev_streams, prev_streams_size) = prev_candidate?;
+        let prev_codes = *last_tree_codes.expect("prev_candidate implies last_tree_codes");
+        return Some(HuffmanPlan {
+            codes: prev_codes,
+            new_tree: false,
+            tree_description: None,
+            four_streams,
+            streams: prev_streams,
+            stream_count,
+            total_size: header_size + jump_size + prev_streams_size,
+        });
+    };
 
     // 新しいテーブルを書くか、Treeless で再利用するか
-    let new_tree = last_tree_weights != Some(encoding.weights.as_slice());
+    if let Some((prev_streams, prev_streams_size)) = prev_candidate
+        && prev_streams_size <= tree_description.len() + new_streams_size
+    {
+        let prev_codes = *last_tree_codes.expect("prev_candidate implies last_tree_codes");
+        return Some(HuffmanPlan {
+            codes: prev_codes,
+            new_tree: false,
+            tree_description: None,
+            four_streams,
+            streams: prev_streams,
+            stream_count,
+            total_size: header_size + jump_size + prev_streams_size,
+        });
+    }
 
     // セクション全体のサイズを見積もる (ヘッダ + テーブル記述 + ストリーム)
-    let tree_size = if new_tree { tree_description.len() } else { 0 };
-    let jump_size = if four_streams { 6 } else { 0 };
-    let streams_size: usize = streams.iter().map(|&(_, bytes)| bytes).sum();
-    let compressed_size = tree_size + jump_size + streams_size;
-    let total = literals_header_size(literals.len()) + compressed_size;
+    let compressed_size = tree_description.len() + jump_size + new_streams_size;
+    let total = header_size + compressed_size;
 
     Some(HuffmanPlan {
-        weights: encoding.weights,
-        codes: encoding.codes,
-        new_tree,
-        tree_description: if new_tree {
-            Some(tree_description)
-        } else {
-            None
-        },
+        codes: packed_codes,
+        new_tree: true,
+        tree_description: Some(tree_description),
         four_streams,
-        streams,
+        streams: new_streams,
+        stream_count,
         total_size: total,
     })
 }
@@ -1454,29 +2227,227 @@ fn write_compressed_literals_section(literals: &[u8], plan: &HuffmanPlan, out: &
             out.push((bytes >> 8) as u8);
         }
     }
-    let mut cursor = 0usize;
-    for &(count, _) in &plan.streams {
+    let codes = &plan.codes;
+    let total_stream_bytes: usize = plan.streams[..plan.stream_count]
+        .iter()
+        .map(|&(_, b)| b)
+        .sum();
+    let stream_base = out.len();
+    out.resize(stream_base + total_stream_bytes + 8, 0);
+    let dst_all = &mut out[stream_base..];
+    if plan.four_streams {
+        let (c0, b0) = plan.streams[0];
+        let (c1, b1) = plan.streams[1];
+        let (c2, b2) = plan.streams[2];
+        let (c3, _b3) = plan.streams[3];
+        let s0 = &literals[..c0];
+        let s1 = &literals[c0..c0 + c1];
+        let s2 = &literals[c0 + c1..c0 + c1 + c2];
+        let s3 = &literals[c0 + c1 + c2..c0 + c1 + c2 + c3];
+        let (mut d0, rest) = dst_all.split_at_mut(b0);
+        let (mut d1, rest) = rest.split_at_mut(b1);
+        let (mut d2, mut d3) = rest.split_at_mut(b2);
+
+        let mut buf0 = 0u64;
+        let mut buf1 = 0u64;
+        let mut buf2 = 0u64;
+        let mut buf3 = 0u64;
+        let mut n0 = 0u32;
+        let mut n1 = 0u32;
+        let mut n2 = 0u32;
+        let mut n3 = 0u32;
+
+        let mut i0 = c0;
+        let mut i1 = c1;
+        let mut i2 = c2;
+        let mut i3 = c3;
+        let fast_quads = c3.saturating_sub(64) / 4;
+        for _ in 0..fast_quads {
+            i0 -= 4;
+            i1 -= 4;
+            i2 -= 4;
+            i3 -= 4;
+
+            let q0 = u32::from_le_bytes(s0[i0..i0 + 4].try_into().expect("4 bytes"));
+            let p03 = codes[(q0 >> 24) as usize];
+            let p02 = codes[((q0 >> 16) & 0xFF) as usize];
+            let p01 = codes[((q0 >> 8) & 0xFF) as usize];
+            let p00 = codes[(q0 & 0xFF) as usize];
+            buf0 |= u64::from(p03 >> 8) << n0;
+            n0 += p03 & 0xFF;
+            buf0 |= u64::from(p02 >> 8) << n0;
+            n0 += p02 & 0xFF;
+            buf0 |= u64::from(p01 >> 8) << n0;
+            n0 += p01 & 0xFF;
+            buf0 |= u64::from(p00 >> 8) << n0;
+            n0 += p00 & 0xFF;
+            d0[..8].copy_from_slice(&buf0.to_le_bytes());
+            let adv0 = (n0 >> 3) as usize;
+            d0 = &mut d0[adv0..];
+            buf0 >>= adv0 << 3;
+            n0 &= 7;
+
+            let q1 = u32::from_le_bytes(s1[i1..i1 + 4].try_into().expect("4 bytes"));
+            let p13 = codes[(q1 >> 24) as usize];
+            let p12 = codes[((q1 >> 16) & 0xFF) as usize];
+            let p11 = codes[((q1 >> 8) & 0xFF) as usize];
+            let p10 = codes[(q1 & 0xFF) as usize];
+            buf1 |= u64::from(p13 >> 8) << n1;
+            n1 += p13 & 0xFF;
+            buf1 |= u64::from(p12 >> 8) << n1;
+            n1 += p12 & 0xFF;
+            buf1 |= u64::from(p11 >> 8) << n1;
+            n1 += p11 & 0xFF;
+            buf1 |= u64::from(p10 >> 8) << n1;
+            n1 += p10 & 0xFF;
+            d1[..8].copy_from_slice(&buf1.to_le_bytes());
+            let adv1 = (n1 >> 3) as usize;
+            d1 = &mut d1[adv1..];
+            buf1 >>= adv1 << 3;
+            n1 &= 7;
+
+            let q2 = u32::from_le_bytes(s2[i2..i2 + 4].try_into().expect("4 bytes"));
+            let p23 = codes[(q2 >> 24) as usize];
+            let p22 = codes[((q2 >> 16) & 0xFF) as usize];
+            let p21 = codes[((q2 >> 8) & 0xFF) as usize];
+            let p20 = codes[(q2 & 0xFF) as usize];
+            buf2 |= u64::from(p23 >> 8) << n2;
+            n2 += p23 & 0xFF;
+            buf2 |= u64::from(p22 >> 8) << n2;
+            n2 += p22 & 0xFF;
+            buf2 |= u64::from(p21 >> 8) << n2;
+            n2 += p21 & 0xFF;
+            buf2 |= u64::from(p20 >> 8) << n2;
+            n2 += p20 & 0xFF;
+            d2[..8].copy_from_slice(&buf2.to_le_bytes());
+            let adv2 = (n2 >> 3) as usize;
+            d2 = &mut d2[adv2..];
+            buf2 >>= adv2 << 3;
+            n2 &= 7;
+
+            let q3 = u32::from_le_bytes(s3[i3..i3 + 4].try_into().expect("4 bytes"));
+            let p33 = codes[(q3 >> 24) as usize];
+            let p32 = codes[((q3 >> 16) & 0xFF) as usize];
+            let p31 = codes[((q3 >> 8) & 0xFF) as usize];
+            let p30 = codes[(q3 & 0xFF) as usize];
+            buf3 |= u64::from(p33 >> 8) << n3;
+            n3 += p33 & 0xFF;
+            buf3 |= u64::from(p32 >> 8) << n3;
+            n3 += p32 & 0xFF;
+            buf3 |= u64::from(p31 >> 8) << n3;
+            n3 += p31 & 0xFF;
+            buf3 |= u64::from(p30 >> 8) << n3;
+            n3 += p30 & 0xFF;
+            d3[..8].copy_from_slice(&buf3.to_le_bytes());
+            let adv3 = (n3 >> 3) as usize;
+            d3 = &mut d3[adv3..];
+            buf3 >>= adv3 << 3;
+            n3 &= 7;
+        }
+        while i0 > 0 {
+            i0 -= 1;
+            let p0 = codes[usize::from(s0[i0])];
+            let nb0 = p0 & 0xFF;
+            let cd0 = u64::from(p0 >> 8);
+            buf0 |= cd0 << n0;
+            let t0 = n0 + nb0;
+            if t0 >= 64 {
+                d0[..8].copy_from_slice(&buf0.to_le_bytes());
+                d0 = &mut d0[8..];
+                buf0 = cd0 >> (64 - n0);
+                n0 = t0 - 64;
+            } else {
+                n0 = t0;
+            }
+        }
+        while i1 > 0 {
+            i1 -= 1;
+            let p1 = codes[usize::from(s1[i1])];
+            let nb1 = p1 & 0xFF;
+            let cd1 = u64::from(p1 >> 8);
+            buf1 |= cd1 << n1;
+            let t1 = n1 + nb1;
+            if t1 >= 64 {
+                d1[..8].copy_from_slice(&buf1.to_le_bytes());
+                d1 = &mut d1[8..];
+                buf1 = cd1 >> (64 - n1);
+                n1 = t1 - 64;
+            } else {
+                n1 = t1;
+            }
+        }
+        while i2 > 0 {
+            i2 -= 1;
+            let p2 = codes[usize::from(s2[i2])];
+            let nb2 = p2 & 0xFF;
+            let cd2 = u64::from(p2 >> 8);
+            buf2 |= cd2 << n2;
+            let t2 = n2 + nb2;
+            if t2 >= 64 {
+                d2[..8].copy_from_slice(&buf2.to_le_bytes());
+                d2 = &mut d2[8..];
+                buf2 = cd2 >> (64 - n2);
+                n2 = t2 - 64;
+            } else {
+                n2 = t2;
+            }
+        }
+        while i3 > 0 {
+            i3 -= 1;
+            let p3 = codes[usize::from(s3[i3])];
+            let nb3 = p3 & 0xFF;
+            let cd3 = u64::from(p3 >> 8);
+            buf3 |= cd3 << n3;
+            let t3 = n3 + nb3;
+            if t3 >= 64 {
+                d3[..8].copy_from_slice(&buf3.to_le_bytes());
+                d3 = &mut d3[8..];
+                buf3 = cd3 >> (64 - n3);
+                n3 = t3 - 64;
+            } else {
+                n3 = t3;
+            }
+        }
+        // 終端 1 ビットを追加し、最後の部分をバイト境界まで書き出す。
+        buf0 |= 1u64 << n0;
+        let tb0 = (n0 as usize / 8) + 1;
+        d0[..tb0].copy_from_slice(&buf0.to_le_bytes()[..tb0]);
+        buf1 |= 1u64 << n1;
+        let tb1 = (n1 as usize / 8) + 1;
+        d1[..tb1].copy_from_slice(&buf1.to_le_bytes()[..tb1]);
+        buf2 |= 1u64 << n2;
+        let tb2 = (n2 as usize / 8) + 1;
+        d2[..tb2].copy_from_slice(&buf2.to_le_bytes()[..tb2]);
+        buf3 |= 1u64 << n3;
+        let tb3 = (n3 as usize / 8) + 1;
+        d3[..tb3].copy_from_slice(&buf3.to_le_bytes()[..tb3]);
+    } else {
+        let (count, bytes) = plan.streams[0];
+        let dst = &mut dst_all[..bytes + 8];
+        let mut wpos = 0usize;
         let mut buffer = 0u64;
         let mut buffered = 0u32;
-        // 各コードは最大 11 ビット。31 ビットまで保持してから追加しても
-        // u64 に収まるので、4 バイト単位でまとめて書き出せる。
-        for &byte in literals[cursor..cursor + count].iter().rev() {
-            let (code, nb) = plan.codes[usize::from(byte)];
-            debug_assert!(nb <= MAX_CODE_LENGTH && code < (1u32 << nb));
-            buffer |= u64::from(code) << buffered;
-            buffered += u32::from(nb);
-            if buffered >= 32 {
-                out.extend_from_slice(&(buffer as u32).to_le_bytes());
-                buffer >>= 32;
-                buffered -= 32;
+        for &byte in literals[..count].iter().rev() {
+            let packed = codes[usize::from(byte)];
+            let nb = packed & 0xFF;
+            let code = u64::from(packed >> 8);
+            buffer |= code << buffered;
+            let total = buffered + nb;
+            if total >= 64 {
+                dst[wpos..wpos + 8].copy_from_slice(&buffer.to_le_bytes());
+                wpos += 8;
+                buffer = code >> (64 - buffered);
+                buffered = total - 64;
+            } else {
+                buffered = total;
             }
         }
         // 終端 1 ビットを追加し、最後の部分をバイト境界まで書き出す。
         buffer |= 1u64 << buffered;
         let tail_bytes = (buffered as usize / 8) + 1;
-        out.extend_from_slice(&buffer.to_le_bytes()[..tail_bytes]);
-        cursor += count;
+        dst[wpos..wpos + tail_bytes].copy_from_slice(&buffer.to_le_bytes()[..tail_bytes]);
     }
+    out.truncate(stream_base + total_stream_bytes);
 }
 
 /// リテラルセクション (Raw_Literals_Block) を書き込む。
@@ -1499,59 +2470,6 @@ fn write_raw_literals_section(literals: &[u8], out: &mut Vec<u8>) {
         out.push(((value >> 8) & 0xFF) as u8);
         out.push(((value >> 16) & 0xFF) as u8);
         out.extend_from_slice(literals);
-    }
-}
-
-/// デコードの逆順で渡されたフィールドを、下位ビットから順に書く。
-///
-/// 出力先の `Vec` に直接書き込み、完成したビット列を別バッファへ
-/// コピーしない。
-struct BitWriter<'a> {
-    out: &'a mut Vec<u8>,
-    buffer: u64,
-    buffered: u32,
-}
-
-impl<'a> BitWriter<'a> {
-    fn new(out: &'a mut Vec<u8>) -> Self {
-        Self {
-            out,
-            buffer: 0,
-            buffered: 0,
-        }
-    }
-
-    /// `value` の下位 `nb_bits` ビットを LSB から順に追加する。
-    #[inline(always)]
-    fn push(&mut self, value: u64, nb_bits: u32) {
-        if nb_bits == 0 {
-            return;
-        }
-        debug_assert!(nb_bits <= 56);
-        let mask = (1u64 << nb_bits) - 1;
-        self.buffer |= (value & mask) << self.buffered;
-        self.buffered += nb_bits;
-        // 完成したバイトは 1 回の memcpy でまとめて書き出す。
-        // バイト単位で Vec を伸ばすより速い。
-        let bytes = (self.buffered / 8) as usize;
-        if bytes > 0 {
-            self.out
-                .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
-            self.buffer >>= bytes * 8;
-            self.buffered -= (bytes * 8) as u32;
-        }
-        debug_assert!(self.buffered < 8);
-    }
-
-    /// 終端 1 ビットとパディングを付けて書き出しを終える。
-    fn finish(mut self) {
-        self.buffer |= 1u64 << self.buffered;
-        self.buffered += 1;
-        let bytes = self.buffered.div_ceil(8) as usize;
-        if bytes > 0 {
-            self.out
-                .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
-        }
     }
 }
 
@@ -1649,6 +2567,7 @@ enum SequenceTablePlan {
     Rle(u8),
     /// 独自の分布を書く (正規化済み確率と accuracy log)
     FseCompressed(Vec<i16>, u8),
+    Repeat,
 }
 
 impl SequenceTablePlan {
@@ -1658,6 +2577,7 @@ impl SequenceTablePlan {
             Self::Predefined => 0,
             Self::Rle(_) => 1,
             Self::FseCompressed(..) => 2,
+            Self::Repeat => 3,
         }
     }
 }
@@ -1674,20 +2594,76 @@ fn fits_predefined(counts: &[u32], spec: &SequenceTypeSpec) -> bool {
         .all(|(code, &count)| count == 0 || code < spec.default_distribution.len())
 }
 
+#[inline(always)]
+fn log2_x8(v: u32) -> u64 {
+    let k = 31 - v.leading_zeros();
+    u64::from((k << 3) + ((v << 3) >> k) - 8)
+}
+
+fn estimate_template_bits_x8(
+    count: usize,
+    counts: &[u32],
+    tpl: &StateWalkerTemplate,
+) -> Option<u64> {
+    if tpl.accuracy_log == 0 {
+        for (sym, &c) in counts.iter().enumerate() {
+            if c > 0 && tpl.frequencies[sym] == 0 {
+                return None;
+            }
+        }
+        return Some(0);
+    }
+    let log_x8 = u64::from(tpl.accuracy_log) << 3;
+    let mut sum_log = 0u64;
+    for (sym, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let f = u32::from(tpl.frequencies[sym]);
+            if f == 0 {
+                return None;
+            }
+            sum_log += u64::from(c) * log2_x8(f);
+        }
+    }
+    let total = (count as u64 + 1) * log_x8;
+    Some(total.saturating_sub(sum_log))
+}
+
+fn estimate_predefined_bits_x8(count: usize, counts: &[u32], spec: &SequenceTypeSpec) -> u64 {
+    let log_x8 = u64::from(spec.default_log) << 3;
+    let mut sum_log = 0u64;
+    for (sym, &c) in counts.iter().enumerate() {
+        if c > 0 {
+            let p = spec.default_distribution[sym];
+            let f = if p < 0 { 1u32 } else { p as u32 };
+            sum_log += u64::from(c) * log2_x8(f);
+        }
+    }
+    let total = (count as u64 + 1) * log_x8;
+    total.saturating_sub(sum_log)
+}
+
 /// コード列から FSE テーブルのモードを選ぶ。
 ///
 /// 参照実装 ZSTD_selectEncodingType (高速ストラテジ系) の移植である。
-/// Repeat モードは使わない (書いても得になる場面が限られるため)。
+/// 直前のテーブルを再利用できる場合は Repeat モードも選ぶ。
 /// どのモードでも書けないコード列は `None` を返す。
 fn select_sequence_mode(
     count: usize,
     last: u8,
     counts: &[u32],
     spec: &SequenceTypeSpec,
+    prev: Option<&StateWalkerTemplate>,
 ) -> Option<SequenceTablePlan> {
     let most_frequent = counts.iter().copied().max().expect("empty histogram");
+    let repeat_cost = prev.and_then(|tpl| estimate_template_bits_x8(count, counts, tpl));
+
     if most_frequent == count as u32 {
         // 全シーケンスで同一コード。
+        if let Some(rc) = repeat_cost
+            && rc <= 8
+        {
+            return Some(SequenceTablePlan::Repeat);
+        }
         // 2 個以下なら既定分布のほうが小さい (RLE は 1 バイトかかる)
         // (参照実装のコメントと同じ判断)。既定分布に無いコードは RLE にする
         if count <= 2 && fits_predefined(counts, spec) {
@@ -1706,14 +2682,41 @@ fn select_sequence_mode(
         .max(min_bits)
         .clamp(5, u32::from(spec.max_log)) as u8;
 
+    let can_predefined = fits_predefined(counts, spec);
+    let predef_cost = if can_predefined {
+        Some(estimate_predefined_bits_x8(count, counts, spec))
+    } else {
+        None
+    };
+
+    let mut present = 0u64;
+    let mut sum_c_log_c = 0u64;
+    for &c in counts {
+        if c > 0 {
+            present += 1;
+            sum_c_log_c += u64::from(c) * log2_x8(c);
+        }
+    }
+    let ideal_bits_x8 = ((count as u64) * log2_x8(count as u32)).saturating_sub(sum_c_log_c)
+        + (u64::from(table_log) << 3);
+    let fse_cost = ideal_bits_x8 + present * 48 + 64;
+
+    if let Some(rc) = repeat_cost {
+        let best_other = predef_cost.map_or(fse_cost, |pc| pc.min(fse_cost));
+        if rc <= best_other {
+            return Some(SequenceTablePlan::Repeat);
+        }
+    }
+
     // 小さいブロックや偏りが大きい分布では既定分布のほうが得
     // (参照実装の動的 FSE 最低シーケンス数の計算と同じ式。mult = 7 は
     // ZSTD_fast 相当)
     let mult: u64 = 7;
     let dynamic_fse_nb_seq_min = ((1u64 << spec.default_log) * mult) >> 3;
-    if fits_predefined(counts, spec)
+    if can_predefined
         && ((count as u64) < dynamic_fse_nb_seq_min
-            || (most_frequent as usize) < count >> (usize::from(spec.default_log) - 1))
+            || (most_frequent as usize) < count >> (usize::from(spec.default_log) - 1)
+            || predef_cost.expect("can_predefined") <= fse_cost)
     {
         return Some(SequenceTablePlan::Predefined);
     }
@@ -1721,21 +2724,25 @@ fn select_sequence_mode(
     // FSE_Compressed モード。
     // 最後のシンボルは最終 state を自由に選べるので、分布から 1 減らして
     // 確率を節約する (参照実装 ZSTD_buildCTable と同じ)
-    let mut adjusted = counts.to_vec();
+    let mut adjusted = [0u32; 64];
+    let adj_slice = &mut adjusted[..counts.len()];
+    adj_slice.copy_from_slice(counts);
     let last_code = usize::from(last);
-    if adjusted[last_code] > 1 {
-        adjusted[last_code] -= 1;
+    if adj_slice[last_code] > 1 {
+        adj_slice[last_code] -= 1;
     }
-    match fse::normalize_counts(&adjusted, spec.max_code, table_log) {
+    match fse::normalize_counts(adj_slice, spec.max_code, table_log) {
         Ok(normalized) => Some(SequenceTablePlan::FseCompressed(normalized, table_log)),
-        // 正規化できない場合は既定分布にフォールバックする。
-        // 既定分布にも無いコードなら、このブロックは圧縮しない
-        Err(_) if fits_predefined(counts, spec) => Some(SequenceTablePlan::Predefined),
+        // 正規化できない場合は Repeat または既定分布にフォールバックする。
+        // どちらも使えないコードなら、このブロックは圧縮しない
+        Err(_) if repeat_cost.is_some() => Some(SequenceTablePlan::Repeat),
+        Err(_) if can_predefined => Some(SequenceTablePlan::Predefined),
         Err(_) => None,
     }
 }
 
 /// シーケンスの符号と、デコードの逆順で詰めた追加ビット。
+#[derive(Clone, Copy)]
 struct SequenceCode {
     ll: u8,
     ml: u8,
@@ -1746,14 +2753,54 @@ struct SequenceCode {
 
 /// シーケンスセクションを書き込む。
 ///
-/// FSE テーブルはコード列の分布に応じて RLE / Predefined / FSE_Compressed
+/// FSE テーブルはコード列の分布に応じて RLE / Predefined / FSE_Compressed / Repeat
 /// のいずれかのモードで書く。
 ///
 /// コード列に適合するテーブルを用意できないときは `false` を返す。
 /// その場合 `out` には途中までのバイトが残ることがある。呼び出し側は
 /// 圧縮ブロック自体を捨てて raw ブロックにフォールバックする。
-fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
+fn write_sequences_section(scratch: &mut EncoderScratch, out: &mut Vec<u8>) -> bool {
+    let sequences = &scratch.sequences;
     let count = sequences.len();
+    scratch.codes.clear();
+    if scratch.codes.capacity() < count {
+        scratch.codes.reserve(count - scratch.codes.len());
+    }
+    let mut ll_counts = [0u32; 36];
+    let mut of_counts = [0u32; 32];
+    let mut ml_counts = [0u32; 53];
+    for sequence in sequences {
+        let (ll_code, ll_extra) = literals_length_code(sequence.literals_length as u32);
+        let offset_value = sequence.offset_value;
+        let of_code = 31 - offset_value.leading_zeros();
+        let of_extra = u64::from(offset_value - (1u32 << of_code));
+        let (ml_code, ml_extra) = match_length_code(sequence.match_length as u32);
+        let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
+        let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
+        scratch.codes.push(SequenceCode {
+            ll: ll_code,
+            of: of_code as u8,
+            ml: ml_code,
+            extras: u64::from(ll_extra)
+                | (u64::from(ml_extra) << ll_extra_bits)
+                | (of_extra << (ll_extra_bits + ml_extra_bits)),
+            extra_bits: (ll_extra_bits + ml_extra_bits + of_code) as u8,
+        });
+        ll_counts[usize::from(ll_code)] += 1;
+        of_counts[usize::from(of_code as u8)] += 1;
+        ml_counts[usize::from(ml_code)] += 1;
+    }
+    write_sequences_from_codes(scratch, &ll_counts, &of_counts, &ml_counts, out)
+}
+
+fn write_sequences_from_codes(
+    scratch: &mut EncoderScratch,
+    ll_counts: &[u32; 36],
+    of_counts: &[u32; 32],
+    ml_counts: &[u32; 53],
+    out: &mut Vec<u8>,
+) -> bool {
+    let count = scratch.codes.len();
     // Number_of_Sequences (可変長)
     if count < 128 {
         out.push(count as u8);
@@ -1767,194 +2814,311 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
         out.push(((rest >> 8) & 0xFF) as u8);
     }
 
-    let mut codes = Vec::with_capacity(count);
-    let mut ll_counts = [0u32; 36];
-    let mut of_counts = [0u32; 32];
-    let mut ml_counts = [0u32; 53];
-    for sequence in sequences {
-        let (ll_code, ll_extra) = literals_length_code(sequence.literals_length as u32);
-        let offset_value = sequence.offset_value;
-        let of_code = 31 - offset_value.leading_zeros();
-        let of_extra = u64::from(offset_value - (1u32 << of_code));
-        let (ml_code, ml_extra) = match_length_code(sequence.match_length as u32);
-        let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
-        let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
-        codes.push(SequenceCode {
-            ll: ll_code,
-            of: of_code as u8,
-            ml: ml_code,
-            extras: u64::from(ll_extra)
-                | (u64::from(ml_extra) << ll_extra_bits)
-                | (of_extra << (ll_extra_bits + ml_extra_bits)),
-            extra_bits: (ll_extra_bits + ml_extra_bits + of_code) as u8,
-        });
-        ll_counts[usize::from(ll_code)] += 1;
-        of_counts[usize::from(of_code as u8)] += 1;
-        ml_counts[usize::from(ml_code)] += 1;
-    }
+    let Some((last, rest)) = scratch.codes.split_last() else {
+        return false;
+    };
+    let last_ll = last.ll;
+    let last_of = last.of;
+    let last_ml = last.ml;
+    let last_extras = last.extras;
+    let last_extra_bits = u32::from(last.extra_bits);
 
-    let Some((last, rest)) = codes.split_last() else {
-        return false;
-    };
     // モード決定
-    let Some(ll_plan) =
-        select_sequence_mode(count, last.ll, &ll_counts, &LITERALS_LENGTH_TYPE_SPEC)
-    else {
+    let Some(ll_plan) = select_sequence_mode(
+        count,
+        last_ll,
+        ll_counts,
+        &LITERALS_LENGTH_TYPE_SPEC,
+        scratch.prev_ll.as_ref(),
+    ) else {
         return false;
     };
-    let Some(of_plan) = select_sequence_mode(count, last.of, &of_counts, &OFFSET_TYPE_SPEC) else {
+    let Some(of_plan) = select_sequence_mode(
+        count,
+        last_of,
+        of_counts,
+        &OFFSET_TYPE_SPEC,
+        scratch.prev_of.as_ref(),
+    ) else {
         return false;
     };
-    let Some(ml_plan) = select_sequence_mode(count, last.ml, &ml_counts, &MATCH_LENGTH_TYPE_SPEC)
-    else {
+    let Some(ml_plan) = select_sequence_mode(
+        count,
+        last_ml,
+        ml_counts,
+        &MATCH_LENGTH_TYPE_SPEC,
+        scratch.prev_ml.as_ref(),
+    ) else {
         return false;
     };
     let modes = ll_plan.mode_bits() << 6 | of_plan.mode_bits() << 4 | ml_plan.mode_bits() << 2;
     out.push(modes);
 
     // テーブル記述の順序は LL → OF → ML。各表の初期状態は最後のコードで決める。
-    let mut ll_walk = prepare_sequence_table(ll_plan, last.ll, &LITERALS_LENGTH_TYPE_SPEC, out);
-    let mut of_walk = prepare_sequence_table(of_plan, last.of, &OFFSET_TYPE_SPEC, out);
-    let mut ml_walk = prepare_sequence_table(ml_plan, last.ml, &MATCH_LENGTH_TYPE_SPEC, out);
+    let mut ll_walk = prepare_sequence_table(
+        ll_plan,
+        last_ll,
+        &LITERALS_LENGTH_TYPE_SPEC,
+        &mut scratch.predefined_ll,
+        scratch.prev_ll.as_ref(),
+        &mut scratch.trial_ll,
+        out,
+    );
+    let mut of_walk = prepare_sequence_table(
+        of_plan,
+        last_of,
+        &OFFSET_TYPE_SPEC,
+        &mut scratch.predefined_of,
+        scratch.prev_of.as_ref(),
+        &mut scratch.trial_of,
+        out,
+    );
+    let mut ml_walk = prepare_sequence_table(
+        ml_plan,
+        last_ml,
+        &MATCH_LENGTH_TYPE_SPEC,
+        &mut scratch.predefined_ml,
+        scratch.prev_ml.as_ref(),
+        &mut scratch.trial_ml,
+        out,
+    );
 
     // RLE モードも同じ手順を使える。0 ビットのフィールドは出力されない。
-    let mut writer = BitWriter::new(out);
+    let base = out.len();
+    let max_bytes = count * 12 + 32;
+    out.resize(base + max_bytes, 0);
+    let mut wbuf = &mut out[base..base + max_bytes];
+    let mut buffer = 0u64;
+    let mut buffered = 0u32;
+    macro_rules! push_raw {
+        ($val:expr, $nb:expr) => {{
+            buffer |= ($val) << buffered;
+            let total = buffered + ($nb);
+            wbuf[..8].copy_from_slice(&buffer.to_le_bytes());
+            let bytes = (total >> 3) as usize;
+            wbuf = &mut wbuf[bytes..];
+            buffer >>= bytes << 3;
+            buffered = total & 7;
+        }};
+    }
     // デコード順のフィールドを逆順に書き出す。
     // 連続するフィールドは 1 回の push にまとめ、呼び出し回数を減らす。
-    for (index, code) in codes.iter().enumerate().rev() {
+    if last_extra_bits <= 56 {
+        push_raw!(last_extras, last_extra_bits);
+    } else {
+        push_raw!(last_extras & ((1u64 << 56) - 1), 56);
+        push_raw!(last_extras >> 56, last_extra_bits - 56);
+    }
+    for code in rest.iter().rev() {
         // state 更新 (デコード順は LL → ML → OF)。
         // 直後の追加ビットと合わせて 56 ビット以内なら 1 回で書く。
-        let (state_value, state_nb) = if index < rest.len() {
-            let (of_bits, of_nb) = of_walk.step(code.of);
-            let (ml_bits, ml_nb) = ml_walk.step(code.ml);
-            let (ll_bits, ll_nb) = ll_walk.step(code.ll);
-            let of_nb_u = u32::from(of_nb);
-            let ml_nb_u = u32::from(ml_nb);
-            let value = u64::from(of_bits)
-                | (u64::from(ml_bits) << of_nb_u)
-                | (u64::from(ll_bits) << (of_nb_u + ml_nb_u));
-            (value, of_nb_u + ml_nb_u + u32::from(ll_nb))
-        } else {
-            (0, 0)
-        };
+        let (of_bits, of_nb) = of_walk.step(code.of);
+        let (ml_bits, ml_nb) = ml_walk.step(code.ml);
+        let (ll_bits, ll_nb) = ll_walk.step(code.ll);
+        let state_value = u64::from(of_bits)
+            | (u64::from(ml_bits) << of_nb)
+            | (u64::from(ll_bits) << (of_nb + ml_nb));
+        let state_nb = of_nb + ml_nb + ll_nb;
         // 追加ビット (デコード順は offset → ML → LL)
-        let total_nb = state_nb + u32::from(code.extra_bits);
+        let extra_nb = u32::from(code.extra_bits);
+        let total_nb = state_nb + extra_nb;
         if total_nb <= 56 {
-            writer.push(state_value | (code.extras << state_nb), total_nb);
+            push_raw!(state_value | (code.extras << state_nb), total_nb);
         } else {
             // 全体が 56 ビットを超えたら state と追加ビットを分ける。
             // 追加ビットだけでも最大 63 ビットあるため、下位から順に書く。
-            writer.push(state_value, state_nb);
-            let extra_nb = u32::from(code.extra_bits);
+            push_raw!(state_value, state_nb);
             let low = extra_nb.min(56);
-            writer.push(code.extras, low);
-            writer.push(code.extras >> low, extra_nb - low);
+            push_raw!(code.extras & ((1u64 << low) - 1), low);
+            push_raw!(code.extras >> low, extra_nb - low);
         }
     }
     // 初期 state (デコード順は LL → OF → ML)
-    let ml_nb = u32::from(ml_walk.accuracy_log);
-    let of_nb = u32::from(of_walk.accuracy_log);
-    let ll_nb = u32::from(ll_walk.accuracy_log);
-    writer.push(
-        ml_walk.state as u64
-            | ((of_walk.state as u64) << ml_nb)
-            | ((ll_walk.state as u64) << (ml_nb + of_nb)),
-        ml_nb + of_nb + ll_nb,
+    let ml_nb = u32::from(ml_walk.template.accuracy_log);
+    let of_nb = u32::from(of_walk.template.accuracy_log);
+    let ll_nb = u32::from(ll_walk.template.accuracy_log);
+    let ml_raw = ml_walk.state - (1u32 << ml_nb);
+    let of_raw = of_walk.state - (1u32 << of_nb);
+    let ll_raw = ll_walk.state - (1u32 << ll_nb);
+    push_raw!(
+        u64::from(ml_raw) | (u64::from(of_raw) << ml_nb) | (u64::from(ll_raw) << (ml_nb + of_nb)),
+        ml_nb + of_nb + ll_nb
     );
-    writer.finish();
+    buffer |= 1u64 << buffered;
+    let final_bytes = (buffered as usize / 8) + 1;
+    wbuf[..final_bytes].copy_from_slice(&buffer.to_le_bytes()[..final_bytes]);
+    let written = max_bytes - wbuf.len() + final_bytes;
+    out.truncate(base + written);
     true
 }
 
 /// モードに応じたシーケンス用テーブルを用意し、テーブル記述を書き込む。
-fn prepare_sequence_table(
+fn prepare_sequence_table<'a>(
     plan: SequenceTablePlan,
     last: u8,
     spec: &SequenceTypeSpec,
+    predefined_cache: &'a mut Option<StateWalkerTemplate>,
+    prev: Option<&'a StateWalkerTemplate>,
+    trial_out: &'a mut Option<StateWalkerTemplate>,
     out: &mut Vec<u8>,
-) -> StateWalker {
-    let table = match plan {
+) -> StateWalker<'a> {
+    match plan {
         SequenceTablePlan::Predefined => {
-            fse::predefined_table(spec.default_distribution, spec.default_log)
-                .expect("invalid predefined distribution")
+            let tpl = predefined_cache.get_or_insert_with(|| {
+                StateWalkerTemplate::from_normalized(spec.default_distribution, spec.default_log)
+            });
+            let slot = trial_out.insert(tpl.clone());
+            slot.instantiate(last)
         }
         SequenceTablePlan::Rle(symbol) => {
             out.push(symbol);
-            FseTable::new_rle(symbol)
+            let slot = trial_out.insert(StateWalkerTemplate::new_rle(symbol));
+            slot.instantiate(symbol)
         }
         SequenceTablePlan::FseCompressed(normalized, table_log) => {
             let description = fse::write_normalized_counts(&normalized, table_log)
                 .expect("invalid normalized counts");
             out.extend_from_slice(&description);
-            fse::build_decode_table(&normalized, table_log)
-                .expect("invalid normalized distribution")
+            let slot =
+                trial_out.insert(StateWalkerTemplate::from_normalized(&normalized, table_log));
+            slot.instantiate(last)
         }
-    };
-    StateWalker::new(&table, last)
+        SequenceTablePlan::Repeat => {
+            *trial_out = None;
+            prev.expect("repeat requires previous table")
+                .instantiate(last)
+        }
+    }
 }
 
-/// シンボルに割り当てた状態の範囲と、ビット幅が切り替わる境界。
-#[derive(Clone, Copy, Default)]
-struct SymbolTransform {
-    start: u16,
-    frequency: u16,
-    threshold: u16,
-    max_bits: u8,
-}
-
-/// 復号の逆順でシーケンスを書き出すための FSE 状態。
-struct StateWalker {
-    transforms: [SymbolTransform; MATCH_LENGTH_BASE.len()],
-    states: Vec<u16>,
+#[derive(Clone)]
+struct StateWalkerTemplate {
+    transforms: [u64; 64],
+    states: [u16; 512],
+    frequencies: [u16; 64],
+    starts: [u16; 64],
     accuracy_log: u8,
-    state: u16,
 }
 
-impl StateWalker {
-    fn new(table: &FseTable, last: u8) -> Self {
-        let mut transforms = [SymbolTransform::default(); MATCH_LENGTH_BASE.len()];
-        for entry in &table.entries {
-            transforms[usize::from(entry.symbol)].frequency += 1;
-        }
-        // 同じシンボルの状態を 1 区間に集める。必要な要素数は復号表と同じ。
-        let mut next = [0u16; MATCH_LENGTH_BASE.len()];
-        let mut start = 0;
-        for (cursor, transform) in next.iter_mut().zip(&mut transforms) {
-            let f = transform.frequency;
-            if f != 0 {
-                *cursor = start;
-                transform.start = start;
-                transform.max_bits = table.accuracy_log - f.ilog2() as u8;
-                transform.threshold = f << transform.max_bits;
-                start += f;
-            }
-        }
-        let mut states = vec![0; table.entries.len()];
-        for (state, entry) in table.entries.iter().enumerate() {
-            let cursor = &mut next[usize::from(entry.symbol)];
-            states[usize::from(*cursor)] = state as u16;
-            *cursor += 1;
-        }
-        let state = states[usize::from(transforms[usize::from(last)].start)];
+impl StateWalkerTemplate {
+    fn new_rle(symbol: u8) -> Self {
+        let mut transforms = [0u64; 64];
+        let mut frequencies = [0u16; 64];
+        let idx = usize::from(symbol) & 63;
+        frequencies[idx] = 1;
+        let dfs = (-1i32) as u32;
+        transforms[idx] = u64::from(dfs) << 32;
+        let mut states = [0u16; 512];
+        states[0] = 1;
         Self {
             transforms,
             states,
-            accuracy_log: table.accuracy_log,
-            state,
+            frequencies,
+            starts: [0u16; 64],
+            accuracy_log: 0,
         }
     }
 
+    fn from_normalized(probabilities: &[i16], accuracy_log: u8) -> Self {
+        let table_size = 1usize << accuracy_log;
+        let mask = table_size - 1;
+        let mut frequencies = [0u16; 64];
+        let mut transforms = [0u64; 64];
+        let mut starts = [0u16; 64];
+        let mut next = [0u16; 64];
+        let mut symbols_at = [0u8; 512];
+        let mut lowprob_count = 0usize;
+        for &p in probabilities {
+            if p == -1 {
+                lowprob_count += 1;
+            }
+        }
+        let boundary = table_size - lowprob_count;
+        let mut next_reserved = table_size;
+        let step = (table_size >> 1) + (table_size >> 3) + 3;
+        let mut position = 0usize;
+        let mut start = 0u16;
+        for (sym, &p) in probabilities.iter().enumerate() {
+            let f = if p == -1 {
+                next_reserved -= 1;
+                symbols_at[next_reserved] = sym as u8;
+                1u16
+            } else if p > 0 {
+                for _ in 0..p {
+                    symbols_at[position] = sym as u8;
+                    loop {
+                        position = (position + step) & mask;
+                        if position < boundary {
+                            break;
+                        }
+                    }
+                }
+                p as u16
+            } else {
+                0u16
+            };
+            if f != 0 {
+                let s = sym & 63;
+                frequencies[s] = f;
+                next[s] = start;
+                starts[s] = start;
+                let max_bits = accuracy_log - f.ilog2() as u8;
+                let threshold = u32::from(f) << max_bits;
+                let dnb = if max_bits == 0 {
+                    0u32
+                } else {
+                    (u32::from(max_bits) << 16).wrapping_sub(threshold)
+                };
+                let dfs = (i32::from(start) - i32::from(f)) as u32;
+                transforms[s] = u64::from(dnb) | (u64::from(dfs) << 32);
+                start += f;
+            }
+        }
+        // 同じシンボルの状態を 1 区間に集める。
+        let bias = 1u16 << accuracy_log;
+        let mut states = [0u16; 512];
+        for (state, &sym) in symbols_at[..table_size].iter().enumerate() {
+            let cursor = &mut next[usize::from(sym) & 63];
+            states[usize::from(*cursor) & 511] = (state as u16) + bias;
+            *cursor += 1;
+        }
+        Self {
+            transforms,
+            states,
+            frequencies,
+            starts,
+            accuracy_log,
+        }
+    }
+
+    fn instantiate(&self, last: u8) -> StateWalker<'_> {
+        let state = u32::from(self.states[usize::from(self.starts[usize::from(last) & 63]) & 511]);
+        StateWalker {
+            template: self,
+            state,
+        }
+    }
+}
+
+/// 復号の逆順でシーケンスを書き出すための FSE 状態。
+struct StateWalker<'a> {
+    template: &'a StateWalkerTemplate,
+    state: u32,
+}
+
+impl StateWalker<'_> {
     /// 復号表は同じシンボルの各状態に `f..2*f` の序数を昇順で割り当てる。
     /// 逆に、次の状態に表の長さを足した `x` を上位の序数と下位の追加ビットに
     /// 分ける。最大幅で割った序数が `f` に届かなければ幅を 1 減らす。
     /// 最大幅が 0 のときは `f` が表の長さに等しく、幅を減らすことはない。
-    #[inline]
-    fn step(&mut self, symbol: u8) -> (u32, u8) {
-        let t = self.transforms[usize::from(symbol)];
-        let x = self.state + (1 << self.accuracy_log);
-        let width = t.max_bits - u8::from(x < t.threshold);
-        let ordinal = x >> width;
-        self.state = self.states[usize::from(t.start + ordinal - t.frequency)];
-        (u32::from(x & ((1 << width) - 1)), width)
+    #[inline(always)]
+    fn step(&mut self, symbol: u8) -> (u32, u32) {
+        let tf = self.template.transforms[usize::from(symbol) & 63];
+        let x = self.state;
+        let width = x.wrapping_add(tf as u32) >> 16;
+        let idx = ((x >> width) as i32).wrapping_add((tf >> 32) as i32) as usize;
+        self.state = u32::from(self.template.states[idx & 511]);
+        (x & ((1u32 << width) - 1), width)
     }
 }
 

@@ -21,27 +21,24 @@ pub fn xxh64_with_seed(data: &[u8], seed: u64) -> u64 {
     const PRIME5: u64 = 0x27D4EB2F165667C5;
 
     let len = data.len() as u64;
-    let mut cursor = data;
+    let (chunks, tail) = data.as_chunks::<32>();
 
     let mut hash: u64;
-    if cursor.len() >= 32 {
+    if !chunks.is_empty() {
         // 4 つのアキュムレータで 32 バイトずつ処理する
         let mut acc1 = seed.wrapping_add(PRIME1).wrapping_add(PRIME2);
         let mut acc2 = seed.wrapping_add(PRIME2);
         let mut acc3 = seed;
         let mut acc4 = seed.wrapping_sub(PRIME1);
-        while cursor.len() >= 32 {
-            let lanes: [u64; 4] = [
-                u64::from_le_bytes(cursor[0..8].try_into().expect("at least 32 bytes remain")),
-                u64::from_le_bytes(cursor[8..16].try_into().expect("at least 32 bytes remain")),
-                u64::from_le_bytes(cursor[16..24].try_into().expect("at least 32 bytes remain")),
-                u64::from_le_bytes(cursor[24..32].try_into().expect("at least 32 bytes remain")),
-            ];
-            acc1 = round(acc1, lanes[0]);
-            acc2 = round(acc2, lanes[1]);
-            acc3 = round(acc3, lanes[2]);
-            acc4 = round(acc4, lanes[3]);
-            cursor = &cursor[32..];
+        for chunk in chunks {
+            let l0 = u64::from_le_bytes(chunk[0..8].try_into().expect("8 bytes"));
+            let l1 = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+            let l2 = u64::from_le_bytes(chunk[16..24].try_into().expect("8 bytes"));
+            let l3 = u64::from_le_bytes(chunk[24..32].try_into().expect("8 bytes"));
+            acc1 = round(acc1, l0);
+            acc2 = round(acc2, l1);
+            acc3 = round(acc3, l2);
+            acc4 = round(acc4, l3);
         }
         hash = acc1
             .rotate_left(1)
@@ -60,7 +57,6 @@ pub fn xxh64_with_seed(data: &[u8], seed: u64) -> u64 {
     hash = hash.wrapping_add(len);
 
     // 残り 31 バイト以下のテール処理
-    let tail = cursor;
     let mut index = 0;
     while tail.len() - index >= 8 {
         let lane = u64::from_le_bytes(
@@ -104,6 +100,7 @@ pub fn xxh64_with_seed(data: &[u8], seed: u64) -> u64 {
 }
 
 /// 1 レーン (8 バイト) のラウンド処理。
+#[inline(always)]
 fn round(acc: u64, lane: u64) -> u64 {
     const PRIME1: u64 = 0x9E3779B185EBCA87;
     const PRIME2: u64 = 0xC2B2AE3D27D4EB4F;
