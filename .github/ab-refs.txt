@@ -1,4 +1,2 @@
-perf-exp
-perf-exp4
-exp-batch1
 perf-exp5
+exp-pair
