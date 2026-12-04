@@ -1601,27 +1601,27 @@ fn write_raw_literals_section(literals: &[u8], out: &mut Vec<u8>) {
 
 /// デコードの逆順で渡されたフィールドを、下位ビットから順に書く。
 ///
-/// 出力先の `Vec` に直接書き込み、完成したビット列を別バッファへ
-/// コピーしない。
+/// 出力先に直接書き込み、完成したビット列を別バッファへコピーしない。
+///
+/// 書き込み先は `Vec` ではなくスライスで持つ。`Vec` の参照を持つと、
+/// 書き込むたびに `Vec` のポインタと長さをメモリから読み直すコードになる
+/// (書き込み先のバイト列と `Vec` の管理情報が同じメモリにあり、
+/// 書き込みで管理情報が変わらないことをコンパイラが示せないため)。
 struct BitWriter<'a> {
-    out: &'a mut Vec<u8>,
-    /// 次に書き込むバイト位置 (`out` は余白を含めて先に広げてある)
+    /// 書き込み先 (上限 + 8 バイトの余白を含む)
+    out: &'a mut [u8],
+    /// 次に書き込むバイト位置
     pos: usize,
     buffer: u64,
     buffered: u32,
 }
 
 impl<'a> BitWriter<'a> {
-    /// `max_bytes` は書き込むバイト数の上限 (終端を含む)。
-    ///
-    /// 出力を上限 + 8 バイトまで先に広げ、書き込みのたびに `Vec` の
-    /// 容量を確かめないようにする。`finish` で実際の長さに切り詰める。
-    fn new(out: &'a mut Vec<u8>, max_bytes: usize) -> Self {
-        let pos = out.len();
-        out.resize(pos + max_bytes + 8, 0);
+    /// `out` の長さは、書き込むバイト数の上限 (終端を含む) + 8 バイト以上にする。
+    fn new(out: &'a mut [u8]) -> Self {
         Self {
             out,
-            pos,
+            pos: 0,
             buffer: 0,
             buffered: 0,
         }
@@ -1646,13 +1646,13 @@ impl<'a> BitWriter<'a> {
         debug_assert!(self.buffered < 8);
     }
 
-    /// 終端 1 ビットとパディングを付けて書き出しを終える。
-    fn finish(mut self) {
+    /// 終端 1 ビットとパディングを付けて書き出しを終え、書いたバイト数を返す。
+    fn finish(mut self) -> usize {
         self.buffer |= 1u64 << self.buffered;
         self.buffered += 1;
         let bytes = self.buffered.div_ceil(8) as usize;
         self.out[self.pos..self.pos + 8].copy_from_slice(&self.buffer.to_le_bytes());
-        self.out.truncate(self.pos + bytes);
+        self.pos + bytes
     }
 }
 
@@ -1928,7 +1928,11 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
     // 1 シーケンスは最大で state 26 ビットと追加ビット 63 ビット、
     // 最後に初期 state 26 ビットと終端 1 ビットを書く
     let max_bytes = (count * (26 + 63)).div_ceil(8) + 8;
-    let mut writer = BitWriter::new(out, max_bytes);
+    // 出力を上限 + 8 バイトまで先に広げ、書き込みのたびに容量を確かめない。
+    // 書き終えたら実際の長さに切り詰める
+    let start = out.len();
+    out.resize(start + max_bytes + 8, 0);
+    let mut writer = BitWriter::new(&mut out[start..]);
     // デコード順のフィールドを逆順に書き出す。
     // 連続するフィールドは 1 回の push にまとめ、呼び出し回数を減らす。
     for (index, code) in codes.iter().enumerate().rev() {
@@ -1969,7 +1973,8 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
         ml_walk.state() | (of_walk.state() << ml_nb) | (ll_walk.state() << (ml_nb + of_nb)),
         ml_nb + of_nb + ll_nb,
     );
-    writer.finish();
+    let written = writer.finish();
+    out.truncate(start + written);
     true
 }
 
