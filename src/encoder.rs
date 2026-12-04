@@ -1517,29 +1517,53 @@ fn write_compressed_literals_section(literals: &[u8], plan: &HuffmanPlan, out: &
             out.push((bytes >> 8) as u8);
         }
     }
+    // シンボルから (コード | ビット数 << 16) を引く表。u8 で引く 256 要素の
+    // 固定長にして境界検査を省く
+    let mut codes = [0u32; 256];
+    for (slot, &(code, nb)) in codes.iter_mut().zip(&plan.codes) {
+        debug_assert!(nb <= MAX_CODE_LENGTH && code < (1u32 << nb));
+        *slot = code | (u32::from(nb) << 16);
+    }
+    // 出力は先に計画したサイズ + 8 バイトまで広げ、8 バイトの固定長で書く。
+    // WebAssembly では可変長の追記が memory.copy の呼び出しと容量確認になる
+    let streams_start = out.len();
+    let streams_len: usize = plan.streams.iter().map(|&(_, bytes)| bytes).sum();
+    out.resize(streams_start + streams_len + 8, 0);
+    let mut pos = streams_start;
     let mut cursor = 0usize;
-    for &(count, _) in &plan.streams {
+    for &(count, bytes) in &plan.streams {
+        let stream_start = pos;
         let mut buffer = 0u64;
         let mut buffered = 0u32;
-        // 各コードは最大 11 ビット。31 ビットまで保持してから追加しても
-        // u64 に収まるので、4 バイト単位でまとめて書き出せる。
-        for &byte in literals[cursor..cursor + count].iter().rev() {
-            let (code, nb) = plan.codes[usize::from(byte)];
-            debug_assert!(nb <= MAX_CODE_LENGTH && code < (1u32 << nb));
-            buffer |= u64::from(code) << buffered;
-            buffered += u32::from(nb);
-            if buffered >= 32 {
-                out.extend_from_slice(&(buffer as u32).to_le_bytes());
-                buffer >>= 32;
-                buffered -= 32;
+        // 末尾のシンボルから順に、下位ビットから詰める。
+        // 4 シンボル (最大 44 ビット) ごとに、完成したバイトを書き出す。
+        // 書き出し後の残りは 7 ビット以下なので、u64 に必ず収まる
+        let mut quads = literals[cursor..cursor + count].rchunks_exact(4);
+        for quad in &mut quads {
+            for &byte in quad.iter().rev() {
+                let entry = codes[usize::from(byte)];
+                buffer |= u64::from(entry & 0xFFFF) << buffered;
+                buffered += entry >> 16;
             }
+            out[pos..pos + 8].copy_from_slice(&buffer.to_le_bytes());
+            let complete = (buffered / 8) as usize;
+            pos += complete;
+            buffer >>= complete * 8;
+            buffered -= complete as u32 * 8;
         }
-        // 終端 1 ビットを追加し、最後の部分をバイト境界まで書き出す。
+        // 先頭側の端数 (3 シンボル以下) と終端 1 ビット
+        for &byte in quads.remainder().iter().rev() {
+            let entry = codes[usize::from(byte)];
+            buffer |= u64::from(entry & 0xFFFF) << buffered;
+            buffered += entry >> 16;
+        }
         buffer |= 1u64 << buffered;
-        let tail_bytes = (buffered as usize / 8) + 1;
-        out.extend_from_slice(&buffer.to_le_bytes()[..tail_bytes]);
+        out[pos..pos + 8].copy_from_slice(&buffer.to_le_bytes());
+        pos += (buffered as usize / 8) + 1;
+        debug_assert_eq!(pos - stream_start, bytes);
         cursor += count;
     }
+    out.truncate(pos);
 }
 
 /// リテラルセクション (Raw_Literals_Block) を書き込む。
@@ -1932,9 +1956,7 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
     let of_nb = u32::from(of_walk.accuracy_log);
     let ll_nb = u32::from(ll_walk.accuracy_log);
     writer.push(
-        ml_walk.state as u64
-            | ((of_walk.state as u64) << ml_nb)
-            | ((ll_walk.state as u64) << (ml_nb + of_nb)),
+        ml_walk.state() | (of_walk.state() << ml_nb) | (ll_walk.state() << (ml_nb + of_nb)),
         ml_nb + of_nb + ll_nb,
     );
     writer.finish();
@@ -1968,13 +1990,13 @@ fn prepare_sequence_table(
     StateWalker::new(&table, last)
 }
 
-/// シンボルに割り当てた状態の範囲と、ビット幅が切り替わる境界。
+/// シンボルごとの状態遷移の定数 (参照実装の `FSE_symbolCompressionTransform`)。
 #[derive(Clone, Copy, Default)]
 struct SymbolTransform {
-    start: u16,
-    frequency: u16,
-    threshold: u16,
-    max_bits: u8,
+    /// `(x + delta_nb_bits) >> 16` が出力するビット数になる
+    delta_nb_bits: u32,
+    /// `(x >> ビット数) + delta_find_state` が状態表の添字になる
+    delta_find_state: i32,
 }
 
 /// [`StateWalker`] の状態表の長さ (accuracy log の上限 9 に対応)。
@@ -1982,65 +2004,81 @@ const STATE_TABLE_LEN: usize = 1 << fse::MAX_ACCURACY_LOG;
 
 /// 復号の逆順でシーケンスを書き出すための FSE 状態。
 ///
+/// 状態は表の長さを足した値 `x` (表の長さ以上、その 2 倍未満) で持つ。
 /// 復号の逆順に書くループで境界検査を省くため、変換表はシンボル (u8) の
 /// 全範囲、状態表は accuracy log の上限 (9) に合わせた固定長にする。
 struct StateWalker {
     transforms: [SymbolTransform; 256],
+    /// 序数から次の `x` を引く表
     states: [u16; STATE_TABLE_LEN],
     accuracy_log: u8,
-    state: u16,
+    x: u32,
 }
 
 impl StateWalker {
     fn new(table: &FseTable, last: u8) -> Self {
-        let mut transforms = [SymbolTransform::default(); 256];
+        let table_size = 1u32 << table.accuracy_log;
+        let mut frequencies = [0u16; 256];
         for entry in &table.entries {
-            transforms[usize::from(entry.symbol)].frequency += 1;
+            frequencies[usize::from(entry.symbol)] += 1;
         }
         // 同じシンボルの状態を 1 区間に集める。必要な要素数は復号表と同じ。
+        //
+        // 復号表は同じシンボルの各状態に `f..2*f` の序数を昇順で割り当てる。
+        // 逆に `x` を上位の序数と下位の追加ビットに分ける。最大幅 `m` で
+        // 割った序数が `f` に届かない (`x < f << m`) なら幅を 1 減らす。
+        // この判定を、`x` に定数を足して 16 ビット右シフトするだけで行えるよう
+        // `delta_nb_bits = (m << 16) - (f << m)` を前もって求める。
+        let mut transforms = [SymbolTransform::default(); 256];
         let mut next = [0u16; 256];
-        let mut start = 0;
-        for (cursor, transform) in next.iter_mut().zip(&mut transforms) {
-            let f = transform.frequency;
+        let mut start = 0i32;
+        for ((cursor, transform), &f) in next.iter_mut().zip(&mut transforms).zip(&frequencies) {
             if f != 0 {
-                *cursor = start;
-                transform.start = start;
-                transform.max_bits = table.accuracy_log - f.ilog2() as u8;
-                transform.threshold = f << transform.max_bits;
-                start += f;
+                let max_bits = u32::from(table.accuracy_log) - f.ilog2();
+                let threshold = u32::from(f) << max_bits;
+                *cursor = start as u16;
+                *transform = SymbolTransform {
+                    delta_nb_bits: (max_bits << 16).wrapping_sub(threshold),
+                    delta_find_state: start - i32::from(f),
+                };
+                start += i32::from(f);
             }
         }
         debug_assert!(table.entries.len() <= STATE_TABLE_LEN);
         let mut states = [0u16; STATE_TABLE_LEN];
         for (state, entry) in table.entries.iter().enumerate() {
             let cursor = &mut next[usize::from(entry.symbol)];
-            states[usize::from(*cursor) & (STATE_TABLE_LEN - 1)] = state as u16;
+            states[usize::from(*cursor) & (STATE_TABLE_LEN - 1)] =
+                (state as u32 + table_size) as u16;
             *cursor += 1;
         }
-        let state =
-            states[usize::from(transforms[usize::from(last)].start) & (STATE_TABLE_LEN - 1)];
+        // 最後のシンボルの区間の先頭の状態から始める
+        let last_start = transforms[usize::from(last)].delta_find_state
+            + i32::from(frequencies[usize::from(last)]);
+        let x = u32::from(states[last_start as usize & (STATE_TABLE_LEN - 1)]);
         Self {
             transforms,
             states,
             accuracy_log: table.accuracy_log,
-            state,
+            x,
         }
     }
 
-    /// 復号表は同じシンボルの各状態に `f..2*f` の序数を昇順で割り当てる。
-    /// 逆に、次の状態に表の長さを足した `x` を上位の序数と下位の追加ビットに
-    /// 分ける。最大幅で割った序数が `f` に届かなければ幅を 1 減らす。
-    /// 最大幅が 0 のときは `f` が表の長さに等しく、幅を減らすことはない。
+    /// シンボルを 1 つ符号化し、出力するビットとその数を返す。
     #[inline]
     fn step(&mut self, symbol: u8) -> (u32, u8) {
         let t = self.transforms[usize::from(symbol)];
-        let x = self.state + (1 << self.accuracy_log);
-        let width = t.max_bits - u8::from(x < t.threshold);
-        let ordinal = x >> width;
+        let width = self.x.wrapping_add(t.delta_nb_bits) >> 16;
+        let bits = self.x & ((1 << width) - 1);
+        let index = ((self.x >> width) as i32 + t.delta_find_state) as usize;
         // 添字は構築上つねに表の長さ未満で、マスクは境界検査を消すためだけのもの
-        self.state =
-            self.states[usize::from(t.start + ordinal - t.frequency) & (STATE_TABLE_LEN - 1)];
-        (u32::from(x & ((1 << width) - 1)), width)
+        self.x = u32::from(self.states[index & (STATE_TABLE_LEN - 1)]);
+        (bits, width as u8)
+    }
+
+    /// 復号側の初期状態 (表の長さを引いた値) を返す。
+    fn state(&self) -> u64 {
+        u64::from(self.x - (1 << self.accuracy_log))
     }
 }
 

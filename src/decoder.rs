@@ -158,6 +158,67 @@ const DOUBLE_SYMBOL_MIN_LITERALS: usize = 1024;
 /// 残りの復号の 4 バイト書き込みが収まる。
 const LITERALS_SLACK: usize = 8;
 
+/// 4 ストリームの Huffman リテラルを、1 シンボルずつの表でまとめて復号する。
+///
+/// 4 ストリームとも未読ビットが 64 ビット以上あり、書き込みが自分の領域に
+/// 収まる間だけ進める。残りは呼び出し側が復号する。
+///
+/// 1 ラウンドでは、各ストリームの未読ビットの上端に合わせた 8 バイトを 1 回読む。
+/// 窓には 57 ビット以上の未読ビットが入り、5 シンボル (最大 55 ビット) を
+/// 必ず取り出せる。5 シンボルは 8 バイトの固定長で書き、余りは次で上書きする。
+fn decode_four_streams_single(
+    table: &[huffman::HufEntry; huffman::LOOKUP_TABLE_SIZE],
+    max_bits: u8,
+    readers: &mut [BackwardBitReader<'_>; 4],
+    literals: &mut [u8],
+    bases: &[usize; 4],
+    counts: &[usize; 4],
+    positions: &mut [usize; 4],
+) {
+    let shift = 64 - u32::from(max_bits);
+    let data = [
+        readers[0].data(),
+        readers[1].data(),
+        readers[2].data(),
+        readers[3].data(),
+    ];
+    let mut remaining = [
+        readers[0].remaining_bits(),
+        readers[1].remaining_bits(),
+        readers[2].remaining_bits(),
+        readers[3].remaining_bits(),
+    ];
+    // 8 バイトの書き込みが自分の領域に収まれば、隣のストリームの
+    // 復号済みの部分を上書きしない
+    while (0..4).all(|stream| remaining[stream] >= 64 && positions[stream] + 8 <= counts[stream]) {
+        for stream in 0..4 {
+            let r = remaining[stream];
+            let window_start = r.div_ceil(8) - 8;
+            let word = u64::from_le_bytes(
+                *data[stream][window_start..]
+                    .first_chunk::<8>()
+                    .expect("window is in bounds"),
+            );
+            let bits = word << (64 - (r - window_start * 8));
+            let mut symbols = 0u64;
+            let mut used = 0u32;
+            for k in 0..5 {
+                let index = ((bits << used) >> shift) as usize;
+                let entry = table[index & (huffman::LOOKUP_TABLE_SIZE - 1)];
+                symbols |= u64::from(entry.symbol) << (k * 8);
+                used += u32::from(entry.nb_bits);
+            }
+            remaining[stream] = r - used as usize;
+            let at = bases[stream] + positions[stream];
+            literals[at..at + 8].copy_from_slice(&symbols.to_le_bytes());
+            positions[stream] += 5;
+        }
+    }
+    for (reader, &r) in readers.iter_mut().zip(&remaining) {
+        reader.set_remaining_bits(r);
+    }
+}
+
 /// 4 ストリームの Huffman リテラルを、2 シンボル表でまとめて復号する。
 ///
 /// 4 ストリームとも未読ビットが 64 ビット以上あり、書き込みが自分の領域に
@@ -1211,7 +1272,13 @@ impl Decoder {
                     let bases = [0usize, chunk, 2 * chunk, 3 * chunk];
                     let mut readers = [reader1, reader2, reader3, reader4];
                     let mut positions = [0usize; 4];
-                    if regenerated_size >= DOUBLE_SYMBOL_MIN_LITERALS {
+                    // 符号の平均長が最大長の半分より短ければ、1 回の表引きで
+                    // 2 シンボル取れることが多いので 2 シンボル表を使う。
+                    // そうでなければ 1 シンボルずつの表で 5 シンボルずつ読む方が速い
+                    let stream_bits = (streams.len() - 6) * 8;
+                    let short_codes = 2 * stream_bits + regenerated_size
+                        <= usize::from(table.max_bits()) * regenerated_size;
+                    if regenerated_size >= DOUBLE_SYMBOL_MIN_LITERALS && short_codes {
                         if !self.huffman_double_table_valid {
                             table.build_double_symbol_table(&mut self.huffman_double_table);
                             self.huffman_double_table_valid = true;
@@ -1223,6 +1290,16 @@ impl Decoder {
                             .expect("double-symbol table has fixed size");
                         decode_four_streams_fast(
                             double_table,
+                            table.max_bits(),
+                            &mut readers,
+                            self.literals.as_mut_slice(),
+                            &bases,
+                            &counts,
+                            &mut positions,
+                        );
+                    } else {
+                        decode_four_streams_single(
+                            table.lookup_table(),
                             table.max_bits(),
                             &mut readers,
                             self.literals.as_mut_slice(),
