@@ -232,6 +232,43 @@ impl HuffmanTable {
             .expect("lookup table has fixed size")
     }
 
+    /// 1 回の表引きで最大 2 シンボルを復号する表を `out` に作る。
+    ///
+    /// 添字は [`lookup_table`](Self::lookup_table) と同じく先頭 `max_bits`
+    /// ビットである。1 つ目の符号を読んだ残りのビットに 2 つ目の符号が
+    /// 収まるなら、2 シンボルをまとめて 1 エントリにする。
+    ///
+    /// エントリは次のように詰める。
+    /// - 0..8 ビット: 1 つ目のシンボル
+    /// - 8..16 ビット: 2 つ目のシンボル (1 シンボルのときは 0)
+    /// - 16..24 ビット: 消費するビット数の合計
+    /// - 24..32 ビット: シンボル数 (1 か 2)
+    ///
+    /// `out` の長さは [`LOOKUP_TABLE_SIZE`] にする (添字のマスクで境界検査を省くため)。
+    pub(crate) fn build_double_symbol_table(&self, out: &mut Vec<u32>) {
+        let max_bits = u32::from(self.max_bits);
+        let mask = (1usize << max_bits) - 1;
+        let entries = self.lookup_table();
+        out.clear();
+        out.resize(LOOKUP_TABLE_SIZE, 0);
+        for (index, slot) in out[..=mask].iter_mut().enumerate() {
+            let first = entries[index];
+            let first_bits = u32::from(first.nb_bits);
+            // 1 つ目の符号を取り除いた残りのビット (下位は 0 で埋まる)
+            let second = entries[(index << first_bits) & mask];
+            let total_bits = first_bits + u32::from(second.nb_bits);
+            *slot = if total_bits <= max_bits {
+                // 2 つ目の符号もすべて添字のビットの中にある
+                u32::from(first.symbol)
+                    | (u32::from(second.symbol) << 8)
+                    | (total_bits << 16)
+                    | (2 << 24)
+            } else {
+                u32::from(first.symbol) | (first_bits << 16) | (1 << 24)
+            };
+        }
+    }
+
     /// 後方読みビットストリームからシンボルを 1 個復号する。
     ///
     /// 4 ストリームを交互に復号するために使う。ストリームの消費状態は

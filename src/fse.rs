@@ -52,15 +52,6 @@ impl FseTable {
         }
     }
 
-    /// 検証済みの state からエントリを取得する。
-    ///
-    /// 呼び出し側は `state < self.entries.len()` を保証すること。
-    #[inline]
-    pub(crate) fn entry_unchecked(&self, state: usize) -> FseEntry {
-        debug_assert!(state < self.entries.len());
-        self.entries[state]
-    }
-
     /// 現在の state のシンボルを復号する。
     ///
     /// `state` はテーブルの範囲内でなければならない (範囲外は panic する)。

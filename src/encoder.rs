@@ -980,10 +980,13 @@ fn find_sequences_history(
     let mut sequences: Vec<Sequence> = Vec::new();
     let mut literals_start = block_start;
     let mut pos = block_start;
+    // リピートオフセットはループ中ローカルに持つ。参照のまま使うと、
+    // ハッシュ表への書き込みのたびに線形メモリから読み直すコードになる
+    let mut reps = *repeat_offsets;
     while pos + MIN_MATCH <= search_end {
         // マッチはブロックの終端を超えて伸ばせない
         let max_length = block_end - pos;
-        let repeat_distance = repeat_offsets[usize::from(pos == literals_start)] as usize;
+        let repeat_distance = reps[usize::from(pos == literals_start)] as usize;
         let selected = finder.best_match(pos, max_length, repeat_distance);
         match selected {
             Some((distance, length)) => {
@@ -1001,7 +1004,7 @@ fn find_sequences_history(
                 let offset_value = u32::try_from(resolve_repeat(
                     distance as u64,
                     literals_length == 0,
-                    repeat_offsets,
+                    &mut reps,
                 ))
                 .ok()?;
                 sequences.push(Sequence {
@@ -1029,6 +1032,7 @@ fn find_sequences_history(
             }
         }
     }
+    *repeat_offsets = reps;
     // ブロック末の未登録位置を、次ブロックの履歴として登録する。
     // ループを抜けた時点の pos はまだ未登録である。
     while pos < block_end {
@@ -1830,45 +1834,51 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
         out.push(((rest >> 8) & 0xFF) as u8);
     }
 
-    let mut codes = Vec::with_capacity(count);
-    let mut ll_counts = [0u32; 36];
-    let mut of_counts = [0u32; 32];
-    let mut ml_counts = [0u32; 53];
-    for sequence in sequences {
-        let (ll_code, ll_extra) = literals_length_code(sequence.literals_length as u32);
-        let offset_value = sequence.offset_value;
-        let of_code = 31 - offset_value.leading_zeros();
-        let of_extra = u64::from(offset_value - (1u32 << of_code));
-        let (ml_code, ml_extra) = match_length_code(sequence.match_length as u32);
-        let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
-        let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
-        codes.push(SequenceCode {
-            ll: ll_code,
-            of: of_code as u8,
-            ml: ml_code,
-            extras: u64::from(ll_extra)
-                | (u64::from(ml_extra) << ll_extra_bits)
-                | (of_extra << (ll_extra_bits + ml_extra_bits)),
-            extra_bits: (ll_extra_bits + ml_extra_bits + of_code) as u8,
-        });
-        ll_counts[usize::from(ll_code)] += 1;
-        of_counts[usize::from(of_code as u8)] += 1;
-        ml_counts[usize::from(ml_code)] += 1;
-    }
+    // 頻度表は 64 要素にして、コードを 63 でマスクして数える。
+    // コードは最大 52 なのでマスクは値を変えず、境界検査だけが消える
+    let mut ll_counts = [0u32; 64];
+    let mut of_counts = [0u32; 64];
+    let mut ml_counts = [0u32; 64];
+    let codes: Vec<SequenceCode> = sequences
+        .iter()
+        .map(|sequence| {
+            let (ll_code, ll_extra) = literals_length_code(sequence.literals_length as u32);
+            let offset_value = sequence.offset_value;
+            let of_code = 31 - offset_value.leading_zeros();
+            let of_extra = u64::from(offset_value - (1u32 << of_code));
+            let (ml_code, ml_extra) = match_length_code(sequence.match_length as u32);
+            let ll_extra_bits = u32::from(LITERALS_LENGTH_EXTRA_BITS[usize::from(ll_code)]);
+            let ml_extra_bits = u32::from(MATCH_LENGTH_EXTRA_BITS[usize::from(ml_code)]);
+            ll_counts[usize::from(ll_code) & 63] += 1;
+            of_counts[of_code as usize & 63] += 1;
+            ml_counts[usize::from(ml_code) & 63] += 1;
+            SequenceCode {
+                ll: ll_code,
+                of: of_code as u8,
+                ml: ml_code,
+                extras: u64::from(ll_extra)
+                    | (u64::from(ml_extra) << ll_extra_bits)
+                    | (of_extra << (ll_extra_bits + ml_extra_bits)),
+                extra_bits: (ll_extra_bits + ml_extra_bits + of_code) as u8,
+            }
+        })
+        .collect();
+    let ll_counts = &ll_counts[..LITERALS_LENGTH_BASE.len()];
+    let of_counts = &of_counts[..32];
+    let ml_counts = &ml_counts[..MATCH_LENGTH_BASE.len()];
 
     let Some((last, rest)) = codes.split_last() else {
         return false;
     };
     // モード決定
-    let Some(ll_plan) =
-        select_sequence_mode(count, last.ll, &ll_counts, &LITERALS_LENGTH_TYPE_SPEC)
+    let Some(ll_plan) = select_sequence_mode(count, last.ll, ll_counts, &LITERALS_LENGTH_TYPE_SPEC)
     else {
         return false;
     };
-    let Some(of_plan) = select_sequence_mode(count, last.of, &of_counts, &OFFSET_TYPE_SPEC) else {
+    let Some(of_plan) = select_sequence_mode(count, last.of, of_counts, &OFFSET_TYPE_SPEC) else {
         return false;
     };
-    let Some(ml_plan) = select_sequence_mode(count, last.ml, &ml_counts, &MATCH_LENGTH_TYPE_SPEC)
+    let Some(ml_plan) = select_sequence_mode(count, last.ml, ml_counts, &MATCH_LENGTH_TYPE_SPEC)
     else {
         return false;
     };
@@ -1967,22 +1977,28 @@ struct SymbolTransform {
     max_bits: u8,
 }
 
+/// [`StateWalker`] の状態表の長さ (accuracy log の上限 9 に対応)。
+const STATE_TABLE_LEN: usize = 1 << fse::MAX_ACCURACY_LOG;
+
 /// 復号の逆順でシーケンスを書き出すための FSE 状態。
+///
+/// 復号の逆順に書くループで境界検査を省くため、変換表はシンボル (u8) の
+/// 全範囲、状態表は accuracy log の上限 (9) に合わせた固定長にする。
 struct StateWalker {
-    transforms: [SymbolTransform; MATCH_LENGTH_BASE.len()],
-    states: Vec<u16>,
+    transforms: [SymbolTransform; 256],
+    states: [u16; STATE_TABLE_LEN],
     accuracy_log: u8,
     state: u16,
 }
 
 impl StateWalker {
     fn new(table: &FseTable, last: u8) -> Self {
-        let mut transforms = [SymbolTransform::default(); MATCH_LENGTH_BASE.len()];
+        let mut transforms = [SymbolTransform::default(); 256];
         for entry in &table.entries {
             transforms[usize::from(entry.symbol)].frequency += 1;
         }
         // 同じシンボルの状態を 1 区間に集める。必要な要素数は復号表と同じ。
-        let mut next = [0u16; MATCH_LENGTH_BASE.len()];
+        let mut next = [0u16; 256];
         let mut start = 0;
         for (cursor, transform) in next.iter_mut().zip(&mut transforms) {
             let f = transform.frequency;
@@ -1994,13 +2010,15 @@ impl StateWalker {
                 start += f;
             }
         }
-        let mut states = vec![0; table.entries.len()];
+        debug_assert!(table.entries.len() <= STATE_TABLE_LEN);
+        let mut states = [0u16; STATE_TABLE_LEN];
         for (state, entry) in table.entries.iter().enumerate() {
             let cursor = &mut next[usize::from(entry.symbol)];
-            states[usize::from(*cursor)] = state as u16;
+            states[usize::from(*cursor) & (STATE_TABLE_LEN - 1)] = state as u16;
             *cursor += 1;
         }
-        let state = states[usize::from(transforms[usize::from(last)].start)];
+        let state =
+            states[usize::from(transforms[usize::from(last)].start) & (STATE_TABLE_LEN - 1)];
         Self {
             transforms,
             states,
@@ -2019,7 +2037,9 @@ impl StateWalker {
         let x = self.state + (1 << self.accuracy_log);
         let width = t.max_bits - u8::from(x < t.threshold);
         let ordinal = x >> width;
-        self.state = self.states[usize::from(t.start + ordinal - t.frequency)];
+        // 添字は構築上つねに表の長さ未満で、マスクは境界検査を消すためだけのもの
+        self.state =
+            self.states[usize::from(t.start + ordinal - t.frequency) & (STATE_TABLE_LEN - 1)];
         (u32::from(x & ((1 << width) - 1)), width)
     }
 }

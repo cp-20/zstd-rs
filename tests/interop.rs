@@ -205,3 +205,45 @@ fn libzstd_decodes_silesia_frames() {
         assert_libzstd_round_trip(&data, name);
     }
 }
+
+/// 4 ストリームの Huffman リテラルで、各ストリームの末尾に長い符号が並ぶ
+/// フレームを `libzstd` で作り、zstd-rs で復号できることを確認する。
+///
+/// 4 ストリームの高速経路は、各ストリームの残りが 64 ビット以上ある間、
+/// 数シンボルずつ固定長でまとめて書き込む。末尾のシンボルがすべて長い符号だと、
+/// 残りのシンボル数が少ないまま高速経路が続く。そのときに書き込みが
+/// 隣のストリームの領域にはみ出さないことを確かめる。
+#[test]
+fn decodes_huffman_streams_ending_with_long_codes() {
+    for stream_len in 1000..1006 {
+        for tail in 5..10 {
+            let mut data = Vec::new();
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ (stream_len * 16 + tail) as u64;
+            let mut rare = 0x80u8;
+            for _ in 0..4 {
+                for _ in 0..stream_len - tail {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    // 32 種類の頻出シンボルは短い符号になる。
+                    // 種類を多くして、マッチが見つからないようにする
+                    data.push(b'@' + (state >> 59) as u8);
+                }
+                // 1 回だけ現れるシンボルは最長に近い符号になる
+                for _ in 0..tail {
+                    data.push(rare);
+                    rare += 1;
+                }
+            }
+            for level in [1, 3] {
+                let compressed =
+                    zstd::bulk::compress(&data, level).expect("libzstd が圧縮できるはず");
+                let decoded = decoder::decode(&compressed).expect("復号できるはず");
+                assert!(
+                    decoded == data,
+                    "stream_len {stream_len} tail {tail} level {level} で復号結果が一致しない"
+                );
+            }
+        }
+    }
+}
