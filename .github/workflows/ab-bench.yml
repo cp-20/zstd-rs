@@ -1,0 +1,126 @@
+name: A/B Benchmark
+
+# 同じランナーで複数のブランチの wasm を交互に計測する (fork での比較用)。
+# 比べるブランチは .github/ab-refs.txt に 1 行ずつ書く。
+on:
+  push:
+    branches: [ab-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zstd-rs-ab-benchmark
+  cancel-in-progress: true
+
+jobs:
+  ab-bench:
+    name: A/B Benchmark
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm-bench
+    env:
+      NO_COLOR: "1"
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+
+      # wasm-bindgen はクレートと CLI のバージョンを揃える。
+      - name: Install wasm-bindgen CLI
+        run: |
+          expected="wasm-bindgen 0.2.130"
+          if [[ "$(wasm-bindgen --version 2>/dev/null || true)" != "$expected" ]]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
+          fi
+
+      # ランナーに異なる版が入っていても、比較用の最適化ツールは 133 に固定する。
+      - name: Install Binaryen
+        run: |
+          installed="$(wasm-opt --version 2>/dev/null | awk '{print $3}' || true)"
+          if [[ "$installed" == 133 ]]; then
+            exit 0
+          fi
+          version=version_133
+          work="$(mktemp -d "$RUNNER_TEMP/binaryen.XXXXXX")"
+          archive="binaryen-${version}-x86_64-linux.tar.gz"
+          curl --fail --location --output "$work/$archive" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${version}/${archive}"
+          printf '%s  %s\n' 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 \
+            "$work/$archive" | sha256sum --check -
+          tar -xzf "$work/$archive" -C "$work"
+          printf '%s\n' "$work/binaryen-${version}/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Vite+
+        uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+        with:
+          working-directory: wasm-bench
+          node-version: "26"
+          cache: false
+          run-install: false
+
+      - name: Install npm dependencies
+        run: vp install --frozen-lockfile
+
+      # 実行ごとに、ブラウザーと起動に必要なシステムライブラリを導入する。
+      - name: Install Playwright Chromium
+        run: vp exec playwright install --with-deps chromium
+
+      - name: Download Silesia corpus
+        run: bash scripts/download-corpus.sh
+
+      - name: Build variants
+        run: |
+          i=0
+          while read -r ref; do
+            [[ -z "$ref" ]] && continue
+            dir="$RUNNER_TEMP/v$i"
+            git worktree add --detach "$dir" "origin/$ref"
+            echo "v$i = $ref ($(git -C "$dir" rev-parse --short HEAD))" | tee -a "$RUNNER_TEMP/variants.txt"
+            bash "$dir/wasm-bench/scripts/build-wasm.sh"
+            cp -r "$dir/wasm-bench/pkg" "$RUNNER_TEMP/pkg$i"
+            i=$((i + 1))
+          done < ../.github/ab-refs.txt
+          echo "$i" > "$RUNNER_TEMP/variant-count"
+
+      - name: Run interleaved benchmarks
+        run: |
+          n="$(cat "$RUNNER_TEMP/variant-count")"
+          for round in 1 2 3; do
+            for ((i = 0; i < n; i++)); do
+              rm -rf pkg
+              cp -r "$RUNNER_TEMP/pkg$i" pkg
+              log="$RUNNER_TEMP/r${round}-v$i.log"
+              vp exec playwright test > "$log" 2>&1 || { tail -50 "$log"; exit 1; }
+              rs="$(grep -m1 '^zstd-rs: ' "$log")"
+              c="$(grep -m1 '^zstd-emscripten-1: ' "$log")"
+              echo "round $round v$i | $rs | $c" | tee -a "$RUNNER_TEMP/ab.txt"
+            done
+          done
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            printf '## Variants\n\n```text\n'
+            cat "$RUNNER_TEMP/variants.txt"
+            printf '```\n\n## Results\n\n```text\n'
+            cat "$RUNNER_TEMP/ab.txt"
+            printf '```\n\n## Per-file (last round)\n\n```text\n'
+            for f in "$RUNNER_TEMP"/r3-v*.log; do
+              echo "== $(basename "$f")"
+              awk '/^(ファイル|dickens|xml|ooffice|nci|mozilla|samba) /' "$f"
+            done
+            printf '```\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
