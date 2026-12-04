@@ -989,7 +989,7 @@ fn find_sequences_history(
     while pos + MIN_MATCH <= search_end {
         // マッチはブロックの終端を超えて伸ばせない
         let max_length = block_end - pos;
-        let repeat_distance = reps[usize::from(pos == literals_start)] as usize;
+        let repeat_distance = if pos == literals_start { reps[1] as usize } else { 0 };
         let selected = finder.best_match(pos, max_length, repeat_distance);
         match selected {
             Some((distance, length)) => {
