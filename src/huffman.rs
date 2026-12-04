@@ -15,6 +15,9 @@ use crate::fse;
 
 /// Huffman コード長の上限 (RFC 8878 Section 4.2.1)。
 pub const MAX_CODE_LENGTH: u8 = 11;
+
+/// 復号表の長さ (2^MAX_CODE_LENGTH)。
+pub(crate) const LOOKUP_TABLE_SIZE: usize = 1 << MAX_CODE_LENGTH;
 /// 重みの最大値。
 pub const MAX_WEIGHT: u8 = 11;
 
@@ -32,7 +35,8 @@ pub struct HufEntry {
 pub struct HuffmanTable {
     /// コード長の最大値 (テーブルサイズは 2^max_bits)
     max_bits: u8,
-    /// テーブル実体 (長さ 2^max_bits)
+    /// テーブル実体。先頭 2^max_bits 個が有効で、長さは常に
+    /// [`LOOKUP_TABLE_SIZE`] である (添字をマスクして境界検査を省くため)
     entries: Vec<HufEntry>,
 }
 
@@ -180,7 +184,7 @@ pub fn build_table_from_weights(weights: &[u8]) -> Result<HuffmanTable, Error> {
             symbol: 0,
             nb_bits: 0,
         };
-        table_size
+        LOOKUP_TABLE_SIZE
     ];
     let mut position = 0usize;
     // 重み w のシンボルは 2^(w-1) 個のテーブルエントリを占有する
@@ -216,7 +220,16 @@ impl HuffmanTable {
 
     /// 復号テーブルの実体を返す。長さは `2^max_bits` である。
     pub fn entries(&self) -> &[HufEntry] {
-        &self.entries
+        &self.entries[..1 << self.max_bits]
+    }
+
+    /// 長さ [`LOOKUP_TABLE_SIZE`] の固定長として表を返す。
+    /// 添字を `LOOKUP_TABLE_SIZE - 1` でマスクして引くと境界検査が不要になる。
+    pub(crate) fn lookup_table(&self) -> &[HufEntry; LOOKUP_TABLE_SIZE] {
+        self.entries
+            .as_slice()
+            .try_into()
+            .expect("lookup table has fixed size")
     }
 
     /// 後方読みビットストリームからシンボルを 1 個復号する。

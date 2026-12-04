@@ -14,8 +14,10 @@
 //!
 //! - 各フレームは独立しているため、マッチの参照先は同じフレーム内の
 //!   既復号データと、渡された辞書の内容である。リングバッファは不要である
-//! - 入力サイズ由来の値を使った事前割り当て (`Vec::with_capacity`) は行わない
-//!   (破損入力による過大なメモリ確保を防ぐため。shiguredo-rust 規約)
+//! - 入力が宣言する値をそのまま信じた事前割り当ては行わない
+//!   (破損入力による過大なメモリ確保を防ぐため。shiguredo-rust 規約)。
+//!   Frame_Content_Size による一括確保は、残りの入力長から求めた
+//!   展開サイズの上限と `max_output_size` で切った量に限る
 //! - 辞書 (RFC 8878 Section 5) を使う場合は
 //!   [`decode_using_dictionary`] / [`Decoder::decompress_using_dictionary`]
 //!   に渡す。フレームの Dictionary_ID が 0 以外なのに辞書が無い、
@@ -35,6 +37,9 @@ use crate::xxhash;
 /// ブロックごとに細かく再確保すると、WebAssembly の線形メモリが
 /// 拡張を繰り返して増えるため、ある程度の量をまとめて予約する。
 const OUTPUT_RESERVE_CHUNK: usize = 4 * 1024 * 1024;
+
+/// 固定幅コピーが論理的な末尾を越えて書き込んでよいバイト数。
+const WILDCOPY_SLACK: usize = 32;
 
 /// Zstandard フレームのマジックナンバー (RFC 8878 Section 3.1.1)。
 const FRAME_MAGIC: u32 = 0xFD2F_B528;
@@ -240,6 +245,9 @@ pub struct Decoder {
     prev_match_length_table: Option<FseTable>,
     /// 直近使用オフセット (Repeated_Offset1 / 2 / 3)
     repeat_offsets: [u64; 3],
+    /// 現在のフレームの展開後の終端位置 (`output` 上の位置)。
+    /// Frame_Content_Size が無いフレームでは `usize::MAX`
+    content_end: usize,
 }
 
 impl Default for Decoder {
@@ -264,6 +272,7 @@ impl Decoder {
     pub fn new() -> Self {
         Self {
             literals: Vec::new(),
+            content_end: usize::MAX,
             max_window_size: MAX_WINDOW_SIZE,
             window_size: 0,
             huffman_table: None,
@@ -442,6 +451,28 @@ impl Decoder {
         let mut cursor = header.header_len;
         let mut decoded_size: u64 = 0;
         let block_max = block_maximum_size(&header);
+        // Frame_Content_Size があれば、展開先をフレーム開始時に一度だけ確保する。
+        // 途中で確保し直すと既存の内容を毎回コピーすることになり、
+        // 大きなフレームでは復号時間の大部分を占める。
+        // 宣言値だけを信じると、短い破損入力で過大な確保ができてしまうため、
+        // 残りの入力で表せる展開サイズの上限でも切る。ブロックは
+        // ヘッダ 3 バイトと 1 バイト以上の内容を持たなければ出力を作れず、
+        // 1 ブロックの出力は Block_Maximum_Size 以下なので、
+        // 「残り入力 / 4 × Block_Maximum_Size」は同じ長さの正当な入力でも
+        // 確保されうる量である。
+        self.content_end = usize::MAX;
+        if let Some(content_size) = header.content_size {
+            let input_bound = ((input.len() - cursor) / 4).saturating_mul(block_max);
+            let output_bound = max_output_size - (output.len() - start);
+            let reserve = usize::try_from(content_size)
+                .unwrap_or(usize::MAX)
+                .min(input_bound)
+                .min(output_bound);
+            output.reserve_exact(reserve.saturating_add(WILDCOPY_SLACK));
+            if let Ok(size) = usize::try_from(content_size) {
+                self.content_end = frame_start.saturating_add(size);
+            }
+        }
         loop {
             if input.len() < cursor + 3 {
                 return Err(Error::UnexpectedEof);
@@ -469,8 +500,11 @@ impl Decoder {
             // 入力由来のサイズを信頼せずに一定量ずつ確保する。
             // reserve_exact で倍々成長を避け、ピークメモリを抑える。
             // ブロックサイズが 0 のフレーム (空の内容など) では確保しない。
-            if block_max > 0 && output.capacity() - output.len() < block_max {
-                output.reserve_exact(OUTPUT_RESERVE_CHUNK.max(block_max));
+            // Frame_Content_Size があればその終端を超える分は確保しない
+            // (超えるブロックはエラーになる)
+            let block_need = block_max.min(self.content_end.saturating_sub(output.len()));
+            if block_max > 0 && output.capacity() - output.len() < block_need + WILDCOPY_SLACK {
+                output.reserve_exact(OUTPUT_RESERVE_CHUNK.max(block_need + WILDCOPY_SLACK));
             }
             match block_type {
                 BlockType::Raw => {
@@ -824,7 +858,10 @@ impl Decoder {
     ) -> Result<(), Error> {
         // リテラルセクション (RFC 8878 Section 3.1.1.3.1)
         let literals_section_size = self.decode_literals(block, block_max)?;
-        let literals = core::mem::take(&mut self.literals);
+        let mut literals = core::mem::take(&mut self.literals);
+        let literals_len = literals.len();
+        // 16 バイト単位のリテラルコピーが範囲外を読まないよう余白を付ける
+        literals.resize(literals_len + WILDCOPY_SLACK, 0);
         // 可視範囲はこのブロックの開始時点で固定する
         // (v1.6.0 はブロックの途中で辞書を窓から外さない)
         let dictionary_content =
@@ -832,6 +869,7 @@ impl Decoder {
         let result = self.decode_sequences(
             &block[literals_section_size..],
             &literals,
+            literals_len,
             output,
             frame_start,
             block_start,
@@ -840,6 +878,7 @@ impl Decoder {
             block_max,
             dictionary_content,
         );
+        literals.truncate(literals_len);
         self.literals = literals;
         result
     }
@@ -936,24 +975,21 @@ impl Decoder {
                 let region = &block[header_len..header_len + compressed_size];
 
                 // Huffman テーブルの取得 (Compressed は新規、Treeless は再利用)
-                let (table, streams): (HuffmanTable, &[u8]) = match block_type {
+                // 表は self に保持したまま参照し、ブロックごとに複製しない
+                let streams: &[u8] = match block_type {
                     LiteralsBlockType::Compressed => {
                         let parsed = huffman::parse_tree_description(region)?;
-                        let table = parsed.table;
                         // 次ブロック以降の Treeless モード用に保持する
-                        self.huffman_table = Some(table.clone());
-                        let streams = &region[parsed.consumed_bytes..];
-                        (table, streams)
+                        self.huffman_table = Some(parsed.table);
+                        &region[parsed.consumed_bytes..]
                     }
-                    LiteralsBlockType::Treeless => {
-                        let table = self
-                            .huffman_table
-                            .clone()
-                            .ok_or(Error::BadLiteralsSection)?;
-                        (table, region)
-                    }
+                    LiteralsBlockType::Treeless => region,
                     _ => unreachable!("block_type is Compressed or Treeless"),
                 };
+                let table: &HuffmanTable = self
+                    .huffman_table
+                    .as_ref()
+                    .ok_or(Error::BadLiteralsSection)?;
 
                 // 1 ストリームまたは 4 ストリームの復号
                 // (RFC 8878 Section 3.1.1.3.1.6)
@@ -1000,11 +1036,66 @@ impl Decoder {
                     // 4 ストリームの出力先を確保する。全バイトを復号して
                     // 書き込むため、既存の内容は問題にならない。末尾の 4 バイトは
                     // ストリームごとの 4 バイト書き込み用の余白である。
-                    self.literals.resize(regenerated_size + 4, 0);
+                    self.literals.resize(regenerated_size + 8, 0);
                     let counts = [chunk, chunk, chunk, last_chunk];
                     let bases = [0usize, chunk, 2 * chunk, 3 * chunk];
                     let mut readers = [reader1, reader2, reader3, reader4];
                     let mut positions = [0usize; 4];
+                    // 高速経路: 4 ストリームとも 64 ビット以上残っている間は、
+                    // 各ストリームから 5 シンボルずつ分岐なしで復号する。
+                    // 8 バイトの窓を未読ビットの上端に合わせて読むと、
+                    // 窓には 57 ビット以上の未読ビットが入り、5 シンボル
+                    // (最大 55 ビット) を 1 回の読み出しで取り出せる。
+                    {
+                        let max_bits = u32::from(table.max_bits());
+                        // 固定長の表を添字のマスクで引くと境界検査が消える
+                        let entries = table.lookup_table();
+                        let data = [
+                            readers[0].data(),
+                            readers[1].data(),
+                            readers[2].data(),
+                            readers[3].data(),
+                        ];
+                        let mut remaining = [
+                            readers[0].remaining_bits(),
+                            readers[1].remaining_bits(),
+                            readers[2].remaining_bits(),
+                            readers[3].remaining_bits(),
+                        ];
+                        let rounds = last_chunk / 5;
+                        let literals = self.literals.as_mut_slice();
+                        let mut round = 0;
+                        while round < rounds && remaining.iter().all(|&r| r >= 64) {
+                            for stream in 0..4 {
+                                let r = remaining[stream];
+                                // 未読ビットの上端を含む 8 バイトの窓
+                                let window_start = r.div_ceil(8) - 8;
+                                let word = u64::from_le_bytes(
+                                    *data[stream][window_start..]
+                                        .first_chunk::<8>()
+                                        .expect("window is in bounds"),
+                                );
+                                let bits = word << (64 - (r - window_start * 8));
+                                let mut used = 0u32;
+                                // 5 シンボルを 8 バイトの固定長で書き、余りは次で上書きする
+                                let mut symbols = [0u8; 8];
+                                for symbol in &mut symbols[..5] {
+                                    let index = ((bits << used) >> (64 - max_bits)) as usize;
+                                    let entry = entries[index & (huffman::LOOKUP_TABLE_SIZE - 1)];
+                                    *symbol = entry.symbol;
+                                    used += u32::from(entry.nb_bits);
+                                }
+                                remaining[stream] = r - used as usize;
+                                let at = bases[stream] + positions[stream];
+                                literals[at..at + 8].copy_from_slice(&symbols);
+                                positions[stream] += 5;
+                            }
+                            round += 1;
+                        }
+                        for (reader, &r) in readers.iter_mut().zip(&remaining) {
+                            reader.set_remaining_bits(r);
+                        }
+                    }
                     loop {
                         let mut progressed = false;
                         for stream in 0..4 {
@@ -1049,7 +1140,8 @@ impl Decoder {
     fn decode_sequences(
         &mut self,
         section: &[u8],
-        literals: &[u8],
+        padded_literals: &[u8],
+        literals_len: usize,
         output: &mut Vec<u8>,
         frame_start: usize,
         block_start: usize,
@@ -1058,6 +1150,7 @@ impl Decoder {
         block_max: usize,
         dictionary_content: &[u8],
     ) -> Result<(), Error> {
+        let literals = &padded_literals[..literals_len];
         if section.is_empty() {
             return Err(Error::UnexpectedEof);
         }
@@ -1150,182 +1243,133 @@ impl Decoder {
         // シーケンス実行。リテラル消費位置を管理する。
         // 追記上限は max_output_size とブロック上限の厳しい方で、
         // 通常経路の比較を 1 回にするため先に合成しておく。
+        let block_limit = block_start.saturating_add(block_max);
         let append_limit = start
             .saturating_add(max_output_size)
-            .min(block_start.saturating_add(block_max));
+            .min(block_limit)
+            .min(self.content_end);
         let mut literals_cursor = 0usize;
-        for index in 0..nb_sequences {
-            let is_last = index + 1 == nb_sequences;
-            // 状態の更新で同じエントリを引き直さないよう、先に読み出す
-            let ll_entry = ll_table.entry_unchecked(ll_state);
-            let of_entry = of_table.entry_unchecked(of_state);
-            let ml_entry = ml_table.entry_unchecked(ml_state);
-            let ll_code = ll_entry.symbol;
-            let of_code = of_entry.symbol;
-            let ml_code = ml_entry.symbol;
-            if usize::from(ll_code) > MAX_LITERALS_LENGTH_CODE
-                || usize::from(of_code) > MAX_OFFSET_CODE
-                || usize::from(ml_code) > MAX_MATCH_LENGTH_CODE
-            {
-                return Err(Error::BadSequencesSection);
-            }
-
-            // 追加ビットは offset → ML → LL の順で読む
-            // (RFC 8878 Section 3.1.1.3.2.1.2)
-            let of_code_u = usize::from(of_code);
-            let ml_code_u = usize::from(ml_code);
-            let ll_code_u = usize::from(ll_code);
-            let of_extra_nb = u32::from(of_code);
-            let ml_extra_nb = u32::from(MATCH_LENGTH_EXTRA_BITS[ml_code_u]);
-            let ll_extra_nb = u32::from(LITERALS_LENGTH_EXTRA_BITS[ll_code_u]);
-            let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
-            // 最大値は 31 + 16 + 16 で 64 未満になる
-            debug_assert!(total_extra_nb <= 64, "extra bits must fit in a read");
-            // state 更新ビットは追加ビットの直後に続く。両方を 1 回の
-            // 先読みに収められる場合は、まとめて取り出して 1 回で消費する。
-            let ll_state_nb = if is_last {
-                0
-            } else {
-                u32::from(ll_entry.nb_bits)
-            };
-            let ml_state_nb = if is_last {
-                0
-            } else {
-                u32::from(ml_entry.nb_bits)
-            };
-            let of_state_nb = if is_last {
-                0
-            } else {
-                u32::from(of_entry.nb_bits)
-            };
-            let total_state_nb = ll_state_nb + ml_state_nb + of_state_nb;
-            let combined_nb = total_extra_nb + total_state_nb;
-            let (of_extra, ml_extra, ll_extra, state_bits) = if combined_nb <= 64 {
-                let bits = reader.peek_left_aligned(combined_nb);
-                let of_extra = if of_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb)) & ((1u64 << of_extra_nb) - 1)
-                };
-                let ml_extra = if ml_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb - ml_extra_nb)) & ((1u64 << ml_extra_nb) - 1)
-                };
-                let ll_extra = if ll_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb)) & ((1u64 << ll_extra_nb) - 1)
-                };
-                let ll_state_bits = if ll_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb - ll_state_nb)) & ((1u64 << ll_state_nb) - 1)
-                };
-                let ml_state_bits = if ml_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb - ll_state_nb - ml_state_nb))
-                        & ((1u64 << ml_state_nb) - 1)
-                };
-                let of_state_bits = if of_state_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - combined_nb)) & ((1u64 << of_state_nb) - 1)
-                };
-                reader.skip_bits(combined_nb);
-                (
-                    of_extra,
-                    ml_extra,
-                    ll_extra,
-                    Some((ll_state_bits, ml_state_bits, of_state_bits)),
-                )
-            } else {
-                let bits = reader.peek_left_aligned(total_extra_nb);
-                let of_extra = if of_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb)) & ((1u64 << of_extra_nb) - 1)
-                };
-                let ml_extra = if ml_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - of_extra_nb - ml_extra_nb)) & ((1u64 << ml_extra_nb) - 1)
-                };
-                let ll_extra = if ll_extra_nb == 0 {
-                    0
-                } else {
-                    (bits >> (64 - total_extra_nb)) & ((1u64 << ll_extra_nb) - 1)
-                };
-                reader.skip_bits(total_extra_nb);
-                (of_extra, ml_extra, ll_extra, None)
-            };
-            let offset_value = (1u64 << of_code_u) + of_extra;
-            let match_length = MATCH_LENGTH_BASE[ml_code_u] + ml_extra as u32;
-            let literals_length = LITERALS_LENGTH_BASE[ll_code_u] + ll_extra as u32;
-
-            // リテラルのコピー
-            let literals_length = literals_length as usize;
-            if literals_cursor + literals_length > literals.len() {
-                return Err(Error::BadSequencesSection);
-            }
-            let append = literals_length + match_length as usize;
-            if append > append_limit - output.len() {
-                // どちらの上限に違反したかを調べて返す
-                if output.len() - start + append > max_output_size {
-                    return Err(Error::OutputTooLarge);
+        // 出力を論理的な上限 + 余白まで広げ、位置 op へ直接書き込む。
+        // 余白は固定幅コピーのはみ出し用で、最後に op で切り詰める。
+        let op_start = output.len();
+        if op_start > append_limit {
+            // 先行する Raw / RLE ブロックで Frame_Content_Size を超えている
+            return Err(Error::FrameContentSizeMismatch);
+        }
+        output.resize(append_limit + WILDCOPY_SLACK, 0);
+        let mut op = op_start;
+        // リピートオフセットと窓サイズはループ中ローカルに持つ
+        let mut repeat_offsets = self.repeat_offsets;
+        let window_size = self.window_size;
+        let result = (|| -> Result<(), Error> {
+            let buf = output.as_mut_slice();
+            for index in 0..nb_sequences {
+                let is_last = index + 1 == nb_sequences;
+                // 状態の更新で同じエントリを引き直さないよう、先に読み出す
+                let ll_entry = ll_table.entry_unchecked(ll_state);
+                let of_entry = of_table.entry_unchecked(of_state);
+                let ml_entry = ml_table.entry_unchecked(ml_state);
+                let ll_code = ll_entry.symbol;
+                let of_code = of_entry.symbol;
+                let ml_code = ml_entry.symbol;
+                if usize::from(ll_code) > MAX_LITERALS_LENGTH_CODE
+                    || usize::from(of_code) > MAX_OFFSET_CODE
+                    || usize::from(ml_code) > MAX_MATCH_LENGTH_CODE
+                {
+                    return Err(Error::BadSequencesSection);
                 }
-                return Err(Error::BadBlockHeader);
-            }
-            if literals_length > 0 {
-                append_slice_reserved(
-                    output,
-                    &literals[literals_cursor..literals_cursor + literals_length],
-                );
-            }
-            literals_cursor += literals_length;
 
-            // オフセット解決とリピートオフセット更新 (RFC 8878 Section 3.1.1.5)
-            let offset = self.resolve_offset(offset_value, literals_length == 0)?;
-            // マッチのコピー (オーバーラップもバイト単位で正しく処理する)。
-            // 既に展開した範囲を超える距離は辞書の末尾から遡る
-            // (RFC 8878 Section 5)。辞書へ入るマッチは Window_Size を超えてよい。
-            // 出力側だけを指すマッチは従来どおり Window_Size 以内に限る
-            self.copy_match(
-                offset,
-                match_length,
-                frame_start,
-                output,
-                dictionary_content,
-            )?;
-
-            if !is_last {
-                // state 更新は LL → ML → OF の順 (RFC 8878 Section 3.1.1.3.2.1.2)。
-                // 追加ビットとまとめて先読みできなかった場合だけ、ここで読む。
-                let (ll_bits, ml_bits, of_bits) = if let Some(bits) = state_bits {
-                    bits
+                // 追加ビットは offset → ML → LL の順で読む
+                // (RFC 8878 Section 3.1.1.3.2.1.2)
+                let of_code_u = usize::from(of_code);
+                let ml_code_u = usize::from(ml_code);
+                let ll_code_u = usize::from(ll_code);
+                let of_extra_nb = u32::from(of_code);
+                let ml_extra_nb = u32::from(MATCH_LENGTH_EXTRA_BITS[ml_code_u]);
+                let ll_extra_nb = u32::from(LITERALS_LENGTH_EXTRA_BITS[ll_code_u]);
+                let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
+                // state 更新ビットは追加ビットの直後に LL → ML → OF の順で続く。
+                // 最後のシーケンスは state を更新しない (ビット数を 0 にする)
+                let state_mask = if is_last { 0 } else { u8::MAX };
+                let ll_state_nb = u32::from(ll_entry.nb_bits & state_mask);
+                let ml_state_nb = u32::from(ml_entry.nb_bits & state_mask);
+                let of_state_nb = u32::from(of_entry.nb_bits & state_mask);
+                let total_state_nb = ll_state_nb + ml_state_nb + of_state_nb;
+                let combined_nb = total_extra_nb + total_state_nb;
+                let (of_extra, ml_extra, ll_extra, ll_bits, ml_bits, of_bits);
+                if combined_nb <= 57 {
+                    // 通常経路: 追加ビットと state 更新ビットを 1 回の先読みで取り出す。
+                    // 各フィールドは分岐なしで上位から順に切り出す
+                    let mut bits = reader.peek_left_aligned(combined_nb);
+                    of_extra = take_bits(&mut bits, of_extra_nb);
+                    ml_extra = take_bits(&mut bits, ml_extra_nb);
+                    ll_extra = take_bits(&mut bits, ll_extra_nb);
+                    ll_bits = take_bits(&mut bits, ll_state_nb);
+                    ml_bits = take_bits(&mut bits, ml_state_nb);
+                    of_bits = take_bits(&mut bits, of_state_nb);
+                    reader.skip_bits(combined_nb);
                 } else {
-                    // 最大値は 9 + 9 + 8 で 64 未満になる
-                    debug_assert!(total_state_nb <= 64, "state bits must fit in a read");
-                    let bits = reader.peek_left_aligned(total_state_nb);
-                    let ll_bits = if ll_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - ll_state_nb)) & ((1u64 << ll_state_nb) - 1)
-                    };
-                    let ml_bits = if ml_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - ll_state_nb - ml_state_nb)) & ((1u64 << ml_state_nb) - 1)
-                    };
-                    let of_bits = if of_state_nb == 0 {
-                        0
-                    } else {
-                        (bits >> (64 - total_state_nb)) & ((1u64 << of_state_nb) - 1)
-                    };
+                    // 大きなオフセットで 1 回に収まらない場合は 2 回に分ける
+                    // (追加ビットは最大 31 + 16 + 16、state 更新ビットは最大 9 + 9 + 8)
+                    let mut bits = reader.peek_left_aligned(total_extra_nb);
+                    of_extra = take_bits(&mut bits, of_extra_nb);
+                    ml_extra = take_bits(&mut bits, ml_extra_nb);
+                    ll_extra = take_bits(&mut bits, ll_extra_nb);
+                    reader.skip_bits(total_extra_nb);
+                    let mut bits = reader.peek_left_aligned(total_state_nb);
+                    ll_bits = take_bits(&mut bits, ll_state_nb);
+                    ml_bits = take_bits(&mut bits, ml_state_nb);
+                    of_bits = take_bits(&mut bits, of_state_nb);
                     reader.skip_bits(total_state_nb);
-                    (ll_bits, ml_bits, of_bits)
-                };
+                }
+                let offset_value = (1u64 << of_code_u) + of_extra;
+                let match_length = MATCH_LENGTH_BASE[ml_code_u] + ml_extra as u32;
+                let literals_length = LITERALS_LENGTH_BASE[ll_code_u] + ll_extra as u32;
+
+                // リテラルのコピー
+                let literals_length = literals_length as usize;
+                if literals_cursor + literals_length > literals.len() {
+                    return Err(Error::BadSequencesSection);
+                }
+                let append = literals_length + match_length as usize;
+                if append > append_limit - op {
+                    // どちらの上限に違反したかを調べて返す
+                    if op - start + append > max_output_size {
+                        return Err(Error::OutputTooLarge);
+                    }
+                    if op + append > block_limit {
+                        return Err(Error::BadBlockHeader);
+                    }
+                    // Frame_Content_Size を超える
+                    return Err(Error::FrameContentSizeMismatch);
+                }
+                // 16 バイト単位でコピーし、はみ出しは後続の書き込みで上書きする
+                // WebAssembly では長さが可変のコピーは memory.copy の呼び出しになり、
+                // 短いコピーでは呼び出しの固定費が大きい。16 バイト単位の
+                // 固定長コピーを繰り返し、はみ出しは後続の書き込みで上書きする
+                let mut copied = 0;
+                loop {
+                    copy_16(buf, op + copied, padded_literals, literals_cursor + copied);
+                    copied += 16;
+                    if copied >= literals_length {
+                        break;
+                    }
+                }
+                op += literals_length;
+                literals_cursor += literals_length;
+
+                // オフセット解決とリピートオフセット更新 (RFC 8878 Section 3.1.1.5)
+                let offset =
+                    resolve_offset(&mut repeat_offsets, offset_value, literals_length == 0)?;
+                let length = match_length as usize;
+                if offset != 0 && offset <= (op - frame_start) as u64 && offset <= window_size {
+                    copy_match_fast(buf, op, offset as usize, length);
+                } else {
+                    self.copy_match_slow(offset, length, frame_start, buf, op, dictionary_content)?;
+                }
+                op += length;
+
+                // state 更新 (最後のシーケンスでは 0 ビットを足すだけで変化しない)
                 ll_state = (ll_entry.baseline + ll_bits as u32) as usize;
                 ml_state = (ml_entry.baseline + ml_bits as u32) as usize;
                 of_state = (of_entry.baseline + of_bits as u32) as usize;
@@ -1336,23 +1380,32 @@ impl Decoder {
                     return Err(Error::BadSequencesSection);
                 }
             }
-        }
 
-        // ビットストリームは正確に消費されなければならない
-        // (先頭を超えて読んだ場合も不正)
-        if !reader.fully_consumed() || reader.overflowed() {
-            return Err(Error::IncompleteBitstream);
-        }
-
-        // 残ったリテラルは末尾に追加する (RFC 8878 Section 3.1.1.3.2)
-        let remaining = literals.len() - literals_cursor;
-        if remaining > append_limit - output.len() {
-            if output.len() - start + remaining > max_output_size {
-                return Err(Error::OutputTooLarge);
+            // ビットストリームは正確に消費されなければならない
+            // (先頭を超えて読んだ場合も不正)
+            if !reader.fully_consumed() || reader.overflowed() {
+                return Err(Error::IncompleteBitstream);
             }
-            return Err(Error::BadBlockHeader);
-        }
-        append_slice_reserved(output, &literals[literals_cursor..]);
+
+            // 残ったリテラルは末尾に追加する (RFC 8878 Section 3.1.1.3.2)
+            let remaining = literals.len() - literals_cursor;
+            if remaining > append_limit - op {
+                if op - start + remaining > max_output_size {
+                    return Err(Error::OutputTooLarge);
+                }
+                if op + remaining > block_limit {
+                    return Err(Error::BadBlockHeader);
+                }
+                // Frame_Content_Size を超える
+                return Err(Error::FrameContentSizeMismatch);
+            }
+            buf[op..op + remaining].copy_from_slice(&literals[literals_cursor..]);
+            op += remaining;
+            Ok(())
+        })();
+        output.truncate(op);
+        self.repeat_offsets = repeat_offsets;
+        result?;
 
         // このブロックで使ったテーブルを次ブロック以降の Repeat モード用に保持する
         self.prev_literals_length_table = Some(ll_table);
@@ -1401,117 +1454,154 @@ impl Decoder {
         }
     }
 
-    /// 1 つのマッチを `output` へコピーする。
+    /// 辞書を参照する、またはウィンドウ外を指すマッチを 1 バイトずつコピーする。
     ///
     /// `offset` が現在の展開位置より大きければ、差分だけ辞書の末尾から読む。
     /// マッチが辞書と出力の境界をまたぐ場合は、辞書を読み終えた続きを
     /// 出力の先頭から読む (v1.6.0 の `ZSTD_execSequenceEnd` と同じ分岐)。
-    #[inline]
-    fn copy_match(
-        &mut self,
+    #[cold]
+    fn copy_match_slow(
+        &self,
         offset: u64,
-        match_length: u32,
+        length: usize,
         frame_start: usize,
-        output: &mut Vec<u8>,
+        buf: &mut [u8],
+        op: usize,
         dictionary_content: &[u8],
     ) -> Result<(), Error> {
         if offset == 0 {
             return Err(Error::BadOffset);
         }
-        let frame_pos = output.len() - frame_start;
-        let length = match_length as usize;
-        // 出力側を参照する高速経路。参照元が出力内かつ Window_Size 以内なら
-        // 辞書の内容は関係しない (RFC 8878 Section 3.1.1.5)。
-        if offset <= frame_pos as u64 && offset <= self.window_size {
-            let offset_usize = offset as usize;
-            if offset_usize >= length {
-                // 非オーバーラップ
-                let source = output.len() - offset_usize;
-                // コピー元とコピー先は重ならない
-                output.extend_from_within(source..source + length);
-            } else {
-                // オーバーラップするマッチは offset バイトずつ複製する
-                let mut remaining = length;
-                while remaining > 0 {
-                    let chunk = offset_usize.min(remaining);
-                    let source = output.len() - offset_usize;
-                    // chunk <= offset なのでコピー元とコピー先は重ならない
-                    output.extend_from_within(source..source + chunk);
-                    remaining -= chunk;
-                }
-            }
-            return Ok(());
-        }
-        if offset <= frame_pos as u64 {
+        if offset <= (op - frame_start) as u64 {
             // 出力内を参照しているがウィンドウ外
             return Err(Error::BadOffset);
         }
-
-        for _ in 0..match_length {
-            let frame_pos = output.len() - frame_start;
+        for i in 0..length {
+            let dst = op + i;
+            let frame_pos = dst - frame_start;
             if offset > frame_pos as u64 {
                 let into_dictionary = offset - frame_pos as u64;
                 if into_dictionary > dictionary_content.len() as u64 {
                     return Err(Error::BadOffset);
                 }
-                let index = dictionary_content.len() - into_dictionary as usize;
-                output.push(dictionary_content[index]);
+                buf[dst] = dictionary_content[dictionary_content.len() - into_dictionary as usize];
             } else {
-                let source = output.len() - offset as usize;
-                let byte = output[source];
-                output.push(byte);
+                buf[dst] = buf[dst - offset as usize];
             }
         }
         Ok(())
     }
+}
 
-    /// オフセット値から実際のオフセットを解決し、リピートオフセットを更新する
-    /// (RFC 8878 Section 3.1.1.5)。
-    ///
-    /// オフセット値 1-3 はリピートコードを意味する。リテラル長が 0 の場合は
-    /// リピートオフセットが 1 つずれる。
-    fn resolve_offset(
-        &mut self,
-        offset_value: u64,
-        literals_length_zero: bool,
-    ) -> Result<u64, Error> {
-        if offset_value > 3 {
-            // リピートオフセットを 1 つずらして新オフセットを先頭に置く
-            let offset = offset_value - 3;
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-            self.repeat_offsets[0] = offset;
-            return Ok(offset);
+/// オフセット値から実際のオフセットを解決し、リピートオフセットを更新する
+/// (RFC 8878 Section 3.1.1.5)。
+///
+/// オフセット値 1-3 はリピートコードを意味する。リテラル長が 0 の場合は
+/// リピートオフセットが 1 つずれる。
+#[inline(always)]
+fn resolve_offset(
+    repeat_offsets: &mut [u64; 3],
+    offset_value: u64,
+    literals_length_zero: bool,
+) -> Result<u64, Error> {
+    if offset_value > 3 {
+        // リピートオフセットを 1 つずらして新オフセットを先頭に置く
+        let offset = offset_value - 3;
+        repeat_offsets[2] = repeat_offsets[1];
+        repeat_offsets[1] = repeat_offsets[0];
+        repeat_offsets[0] = offset;
+        return Ok(offset);
+    }
+    // リピートコード
+    if literals_length_zero && offset_value == 3 {
+        // Repeated_Offset1 - 1 (値 0 になる場合は不正)
+        let offset = repeat_offsets[0] - 1;
+        if offset == 0 {
+            return Err(Error::BadOffset);
         }
-        // リピートコード
-        if literals_length_zero && offset_value == 3 {
-            // Repeated_Offset1 - 1 (値 0 になる場合は不正)
-            let offset = self.repeat_offsets[0] - 1;
-            if offset == 0 {
-                return Err(Error::BadOffset);
-            }
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-            self.repeat_offsets[0] = offset;
-            return Ok(offset);
+        repeat_offsets[2] = repeat_offsets[1];
+        repeat_offsets[1] = repeat_offsets[0];
+        repeat_offsets[0] = offset;
+        return Ok(offset);
+    }
+    // 参照先のリピートオフセットを決める
+    // (リテラル長 0 の場合は 1 つずらす)
+    let index = usize::try_from(offset_value + u64::from(literals_length_zero))
+        .expect("offset_value is at most 3")
+        - 1;
+    let offset = repeat_offsets[index];
+    // 参照したオフセットを先頭に回す (単一ステップの回転)
+    // index 0 (Rep1 参照) は変化なし、index 1 は Rep1 と Rep2 の入替、
+    // index 2 は Rep3 を先頭に回す
+    if index == 1 {
+        repeat_offsets[1] = repeat_offsets[0];
+    } else if index == 2 {
+        repeat_offsets[2] = repeat_offsets[1];
+        repeat_offsets[1] = repeat_offsets[0];
+    }
+    repeat_offsets[0] = offset;
+    Ok(offset)
+}
+
+/// 左詰めのビット列 `bits` の上位 `count` ビット (0 以上 57 以下) を取り出し、
+/// 取り出した分だけ `bits` を左へ詰める。
+#[inline(always)]
+fn take_bits(bits: &mut u64, count: u32) -> u64 {
+    debug_assert!(count < 64);
+    // count が 0 でも 64 ビットのシフトにならないよう 2 回に分ける
+    let value = (*bits >> 1) >> (63 - count);
+    *bits <<= count;
+    value
+}
+
+/// `src[src_pos..src_pos + 16]` を `dst[dst_pos..dst_pos + 16]` へコピーする。
+#[inline(always)]
+fn copy_16(dst: &mut [u8], dst_pos: usize, src: &[u8], src_pos: usize) {
+    let chunk: [u8; 16] = *src[src_pos..]
+        .first_chunk::<16>()
+        .expect("literals have wildcopy slack");
+    dst[dst_pos..dst_pos + 16].copy_from_slice(&chunk);
+}
+
+/// 出力内の `offset` バイト前から `length` バイトのマッチをコピーする。
+///
+/// 末尾を最大 15 バイト越えて書き込むため、呼び出し側は
+/// `op + length + 15 < buf.len()` を保証すること。
+/// オーバーラップするマッチは周期 `offset` の繰り返しになるため、
+/// `offset` の倍数の距離から読んでも結果は変わらない。
+#[inline(always)]
+fn copy_match_fast(buf: &mut [u8], op: usize, offset: usize, length: usize) {
+    debug_assert!(offset > 0 && offset <= op);
+    if offset >= 16 {
+        // 16 バイト単位。チャンクのコピー元はコピー先より前で書き込み済み
+        let mut i = 0;
+        while i < length {
+            let chunk: [u8; 16] = *buf[op - offset + i..]
+                .first_chunk::<16>()
+                .expect("in bounds");
+            buf[op + i..op + i + 16].copy_from_slice(&chunk);
+            i += 16;
         }
-        // 参照先のリピートオフセットを決める
-        // (リテラル長 0 の場合は 1 つずらす)
-        let index = usize::try_from(offset_value + u64::from(literals_length_zero))
-            .expect("offset_value is at most 3")
-            - 1;
-        let offset = self.repeat_offsets[index];
-        // 参照したオフセットを先頭に回す (単一ステップの回転)
-        // index 0 (Rep1 参照) は変化なし、index 1 は Rep1 と Rep2 の入替、
-        // index 2 は Rep3 を先頭に回す
-        if index == 1 {
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-        } else if index == 2 {
-            self.repeat_offsets[2] = self.repeat_offsets[1];
-            self.repeat_offsets[1] = self.repeat_offsets[0];
-        }
-        self.repeat_offsets[0] = offset;
-        Ok(offset)
+        return;
+    }
+    // 8 以上になる offset の倍数を距離として使う
+    let distance = if offset >= 8 {
+        offset
+    } else {
+        offset * 8usize.div_ceil(offset)
+    };
+    // 最初の distance バイトだけは 1 バイトずつ周期を作る
+    let head = distance.min(length);
+    for i in 0..head {
+        buf[op + i] = buf[op + i - offset];
+    }
+    let mut i = head;
+    while i < length {
+        let chunk: [u8; 8] = *buf[op + i - distance..]
+            .first_chunk::<8>()
+            .expect("in bounds");
+        buf[op + i..op + i + 8].copy_from_slice(&chunk);
+        i += 8;
     }
 }
 

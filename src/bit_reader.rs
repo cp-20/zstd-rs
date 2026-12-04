@@ -25,11 +25,8 @@
 pub struct BackwardBitReader<'a> {
     /// 対象データ
     data: &'a [u8],
-    /// 次に読むバイトのインデックス (末尾から減少していく)
-    byte_index: usize,
-    /// 次に読むビット位置 (バイト内、7 から減少していく)
-    bit_index: u8,
-    /// 現在位置からデータ先頭までの有効ビット数
+    /// 現在位置からデータ先頭までの有効ビット数。
+    /// 次に読むビットはデータ全体の (remaining - 1) ビット目 (LSB 基準) である
     remaining: usize,
     /// すべての有効ビットを読み切ったかどうか
     consumed_all: bool,
@@ -38,79 +35,78 @@ pub struct BackwardBitReader<'a> {
 }
 
 impl<'a> BackwardBitReader<'a> {
-    /// 新しいリーダを作る。
+    /// 後方読みビットストリームを初期化する。
     ///
-    /// 最終バイトが 0 の場合、終端 1 ビットが存在しないため不正データとして扱う
-    /// (RFC 8878 Section 4.2.2)。
+    /// 末尾バイトの最上位セットビット (終端フラグ) を探し、その直下から読み始める。
+    /// 末尾バイトが 0 の場合は終端フラグが無いためエラーにする
+    /// (RFC 8878 Section 4.1 / 4.2.2)。
     pub fn new(data: &'a [u8]) -> Result<Self, crate::error::Error> {
-        if data.is_empty() {
+        let Some(&last) = data.last() else {
             return Err(crate::error::Error::IncompleteBitstream);
-        }
-        let last = data[data.len() - 1];
+        };
         if last == 0 {
-            // 最終バイトが 0 は終端 1 ビットがないことを意味する
             return Err(crate::error::Error::IncompleteBitstream);
         }
-        // 最上位のセットビットが終端 1 ビット
-        let flag_bit = 7 - last.leading_zeros() as i8;
-        if flag_bit == 0 {
-            // 有効ビットは最終バイトに無いので、1 つ前のバイトの最上位ビットから始める
-            if data.len() == 1 {
-                return Ok(Self {
-                    data,
-                    byte_index: 0,
-                    bit_index: 0,
-                    remaining: 0,
-                    consumed_all: true,
-                    overflowed: false,
-                });
-            }
-            return Ok(Self {
-                data,
-                byte_index: data.len() - 2,
-                bit_index: 7,
-                remaining: (data.len() - 1) * 8,
-                consumed_all: false,
-                overflowed: false,
-            });
-        }
+        // 終端フラグより下の有効ビット数
+        let flag_bit = 7 - last.leading_zeros() as usize;
+        let remaining = (data.len() - 1) * 8 + flag_bit;
         Ok(Self {
             data,
-            byte_index: data.len() - 1,
-            bit_index: (flag_bit - 1) as u8,
-            remaining: (data.len() - 1) * 8 + flag_bit as usize,
-            consumed_all: false,
+            remaining,
+            consumed_all: remaining == 0,
             overflowed: false,
         })
     }
 
-    /// 現在位置から最大 64 ビットを先読みし、最初のビットを最上位に揃える。
+    /// 現在位置から `count` ビット (最大 64) を、返値の最上位側に揃えて先読みする。
     ///
-    /// 上位 `count` ビットだけが有効で、先頭を超えた部分は 0 になる。
-    #[inline]
+    /// 最初に読むビットが返値の最上位ビットになる。下位の余りビットは不定である。
+    /// データの先頭を超えた部分は 0 ビットとして返す。
+    #[inline(always)]
     pub(crate) fn peek_left_aligned(&self, count: u32) -> u64 {
         debug_assert!(count <= 64, "at most 64 bits can be peeked");
+        // 高速経路: 未読ビットの上端に合わせた 8 バイトの窓には
+        // 57 ビット以上の未読ビットが入る
+        if count <= 57 && self.remaining >= 64 {
+            let window_start = self.remaining.div_ceil(8) - 8;
+            let word = u64::from_le_bytes(
+                *self.data[window_start..]
+                    .first_chunk::<8>()
+                    .expect("window is in bounds"),
+            );
+            return word << (64 - (self.remaining - window_start * 8));
+        }
+        self.peek_left_aligned_slow(count)
+    }
+
+    /// ストリームの先頭付近、または 57 ビットを超える先読み。
+    #[cold]
+    #[inline(never)]
+    fn peek_left_aligned_slow(&self, count: u32) -> u64 {
         if count == 0 || self.remaining == 0 {
             return 0;
         }
-        let shift = u32::from(7 - self.bit_index);
+        // 次に読むビットを含むバイトと、そのバイト内の位置
+        let byte_index = (self.remaining - 1) / 8;
+        let bit_index = ((self.remaining - 1) % 8) as u32;
+        let shift = 7 - bit_index;
         // 現在位置までの 8 バイトを安全なスライス操作で取り出す。
         // 先頭側が不足する場合だけ 0 で埋める。
-        let bits = if self.byte_index >= 7 {
-            let bytes: [u8; 8] = self.data[self.byte_index - 7..=self.byte_index]
+        let bits = if byte_index >= 7 {
+            let bytes: [u8; 8] = self.data[byte_index - 7..=byte_index]
                 .try_into()
                 .expect("8-byte peek");
             u64::from_le_bytes(bytes) << shift
         } else {
-            let len = self.byte_index + 1;
+            let len = byte_index + 1;
             let mut bytes = [0u8; 8];
             bytes[8 - len..].copy_from_slice(&self.data[..len]);
             u64::from_le_bytes(bytes) << shift
         };
         // 8 バイトを左に揃えると、非整列時は下位に最大 7 ビット空く。
         // そこまで要求されたときだけ 9 バイト目から補う。
-        if count > 57 && count > 64 - shift && self.byte_index >= 8 {
-            bits | (u64::from(self.data[self.byte_index - 8]) >> (8 - shift))
+        if count > 57 && count > 64 - shift && byte_index >= 8 {
+            bits | (u64::from(self.data[byte_index - 8]) >> (8 - shift))
         } else {
             bits
         }
@@ -121,7 +117,7 @@ impl<'a> BackwardBitReader<'a> {
     /// 最初に読むビットが返値の最上位ビットになる。
     /// データの先頭を超えた部分は 0 ビットとして返す。
     /// `count` が 64 を超える場合は debug ビルドで panic する。
-    #[inline]
+    #[inline(always)]
     pub fn peek_bits(&self, count: u32) -> u64 {
         debug_assert!(count <= 64, "at most 64 bits can be peeked");
         if count == 0 {
@@ -132,41 +128,35 @@ impl<'a> BackwardBitReader<'a> {
 
     /// `count` ビット消費する (先読みした分を読み飛ばす)。
     /// 先頭を超えた場合は 0 ビットとして扱い `overflowed` を立てる。
-    #[inline]
+    #[inline(always)]
     pub fn skip_bits(&mut self, count: u32) {
         let count = count as usize;
+        // 高速経路: 消費後も未読ビットが残る
+        if count < self.remaining {
+            self.remaining -= count;
+            return;
+        }
+        self.skip_bits_slow(count);
+    }
+
+    /// 未読ビットを使い切る、または超える消費。
+    #[cold]
+    #[inline(never)]
+    fn skip_bits_slow(&mut self, count: usize) {
         if count == 0 {
             return;
         }
-        if self.remaining == 0 {
-            self.overflowed = true;
-            return;
-        }
         if count > self.remaining {
-            self.remaining = 0;
-            self.consumed_all = true;
             self.overflowed = true;
-            self.byte_index = 0;
-            self.bit_index = 0;
-            return;
         }
-        self.remaining -= count;
-        if self.remaining == 0 {
-            self.consumed_all = true;
-            self.byte_index = 0;
-            self.bit_index = 0;
-            return;
-        }
-        let total = self.byte_index * 8 + usize::from(self.bit_index);
-        let next = total - count;
-        self.byte_index = next / 8;
-        self.bit_index = (next % 8) as u8;
+        self.remaining = 0;
+        self.consumed_all = true;
     }
 
     /// `count` ビット (最大 64) 読み込む (先読みして消費する)。
     ///
     /// `count` が 64 を超える場合は debug ビルドで panic する。
-    #[inline]
+    #[inline(always)]
     pub fn read_bits(&mut self, count: u32) -> u64 {
         debug_assert!(count <= 64, "at most 64 bits can be read");
         let value = self.peek_bits(count);
@@ -174,7 +164,31 @@ impl<'a> BackwardBitReader<'a> {
         value
     }
 
-    /// 先頭を超えて読み出した (有効ビットが足りなかった) かどうか。
+    /// 読み出し対象のバイト列を返す。
+    #[inline]
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// 未読のビット数を返す。
+    #[inline]
+    pub(crate) fn remaining_bits(&self) -> usize {
+        self.remaining
+    }
+
+    /// 未読のビット数を `remaining` に設定する。
+    ///
+    /// 呼び出し側でビットを直接消費した後に、位置を書き戻すために使う。
+    /// `remaining` は現在の未読ビット数以下でなければならない。
+    #[inline]
+    pub(crate) fn set_remaining_bits(&mut self, remaining: usize) {
+        debug_assert!(remaining <= self.remaining);
+        self.remaining = remaining;
+        if remaining == 0 {
+            self.consumed_all = true;
+        }
+    }
+
     pub fn overflowed(&self) -> bool {
         self.overflowed
     }

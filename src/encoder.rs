@@ -458,27 +458,28 @@ fn build_compressed_block_from_sequences(
     sequences: &[Sequence],
     state: &mut FrameState,
 ) -> Option<Vec<u8>> {
-    // マッチで覆われないリテラルを集める。短いリテラルが多いため、
-    // 16 バイト未満は固定幅でコピーし、長さを超えた分は次の書き込みで
-    // 上書きする。ブロック末尾と出力容量を超える場合だけ通常のコピーにする。
-    let mut literals: Vec<u8> = Vec::with_capacity(block.len());
+    // マッチで覆われないリテラルを集める。WebAssembly では可変長のコピーが
+    // memory.copy の呼び出しになり、短いコピーでは固定費が大きい。
+    // 16 バイト単位の固定長でコピーし、長さを超えた分は切り詰める。
+    // ブロック末尾にかかる分だけ通常のコピーにする。
+    let mut literals: Vec<u8> = Vec::with_capacity(block.len() + 16);
     let mut cursor = 0usize;
     for sequence in sequences {
         let start = cursor;
         let end = start + sequence.literals_length;
         cursor = end + sequence.match_length;
-        let part = &block[start..end];
-        match part.len() {
-            0 => {}
-            1 => literals.extend_from_slice(&part[..1]),
-            2 => literals.extend_from_slice(&part[..2]),
-            3 => literals.extend_from_slice(&part[..3]),
-            4 => literals.extend_from_slice(&part[..4]),
-            5 => literals.extend_from_slice(&part[..5]),
-            6 => literals.extend_from_slice(&part[..6]),
-            7 => literals.extend_from_slice(&part[..7]),
-            _ => literals.extend_from_slice(part),
+        let base = literals.len();
+        let mut src = start;
+        while src < end {
+            if let Some(chunk) = block[src..].first_chunk::<16>() {
+                literals.extend_from_slice(chunk);
+                src += 16;
+            } else {
+                literals.extend_from_slice(&block[src..end]);
+                break;
+            }
         }
+        literals.truncate(base + sequence.literals_length);
     }
     literals.extend_from_slice(&block[cursor..]);
 
@@ -684,27 +685,24 @@ fn common_prefix_len(input: &[u8], cand: usize, pos: usize, max_length: usize) -
     // 一致長を数える。オーバーラップするマッチも生メモリ比較で正しい
     // (2 つの領域が等しいことは入力自身の周期性を意味し、
     // オーバーラップするコピーの結果と一致する)
+    let left = &input[cand..cand + max_length];
+    let right = &input[pos..pos + max_length];
     let mut length = 0usize;
     // 8 バイトずつ比較して、長い一致をまとめて進める。
-    while length + 8 <= max_length {
-        let left = u64::from_le_bytes(
-            input[cand + length..cand + length + 8]
-                .try_into()
-                .expect("8-byte slice"),
-        );
-        let right = u64::from_le_bytes(
-            input[pos + length..pos + length + 8]
-                .try_into()
-                .expect("8-byte slice"),
-        );
-        if left == right {
-            length += 8;
-        } else {
+    // chunks_exact はチャンク長が型から分かるため、ループ内の境界検査が消える
+    for (l, r) in left.chunks_exact(8).zip(right.chunks_exact(8)) {
+        let l = u64::from_le_bytes(l.try_into().expect("8-byte chunk"));
+        let r = u64::from_le_bytes(r.try_into().expect("8-byte chunk"));
+        if l != r {
             // 最初に異なるバイトは特定済みなので、バイト単位で読み直さない。
-            return length + ((left ^ right).trailing_zeros() as usize) / 8;
+            return length + ((l ^ r).trailing_zeros() as usize) / 8;
         }
+        length += 8;
     }
-    while length < max_length && input[cand + length] == input[pos + length] {
+    for (l, r) in left[length..].iter().zip(&right[length..]) {
+        if l != r {
+            break;
+        }
         length += 1;
     }
     length
@@ -713,7 +711,15 @@ fn common_prefix_len(input: &[u8], cand: usize, pos: usize, max_length: usize) -
 /// 辞書を使わず、フレーム全体を履歴として探索する。
 struct HistoryMatchFinder<'a> {
     input: &'a [u8],
-    /// 各バケットには直近の位置だけを保存する。未登録は u32::MAX。
+    /// 各バケットには直近の位置とハッシュのタグを 32 ビットに詰めて保存する。
+    /// 下位 24 ビットが「位置 + 1」を 2^24 で割った余り (0 は未登録)、
+    /// 上位 8 ビットがバケット選択に使わなかったハッシュのビット。
+    ///
+    /// タグが一致しない候補は入力を読まずに捨てられる。入力のランダムな
+    /// 読み出しはキャッシュミスになりやすく、探索の待ち時間の大半を占めていた。
+    /// 窓は 2^23 以下なので、距離は 24 ビットの剰余から復元できる。
+    /// 2^24 以上古い位置は別の位置に化けるが、候補は必ず入力で照合するため
+    /// 正しさには影響しない。
     slots: Vec<u32>,
     hash_shift: u32,
     window_size: usize,
@@ -730,16 +736,20 @@ impl<'a> HistoryMatchFinder<'a> {
             .max(2);
         Self {
             input,
-            slots: vec![u32::MAX; slots],
+            slots: vec![0; slots],
             hash_shift: 64 - slots.ilog2(),
             window_size,
         }
     }
 
     /// 参照実装の ZSTD_hash7 と同じく、下位 7 バイトを使ってバケットを選ぶ。
+    /// 戻り値はバケットの添字と、エントリに詰めたタグ (上位 8 ビット) である。
     #[inline]
-    fn hash(&self, word: u64) -> usize {
-        ((word << 8).wrapping_mul(58_295_818_150_454_627) >> self.hash_shift) as usize
+    fn hash(&self, word: u64) -> (usize, u32) {
+        let product = (word << 8).wrapping_mul(58_295_818_150_454_627);
+        let index = (product >> self.hash_shift) as usize;
+        let tag = ((product >> (self.hash_shift - 8)) as u32) << SLOT_POSITION_BITS;
+        (index, tag)
     }
 
     /// 位置 `pos` から 8 バイトを読む (ハッシュ計算用)。
@@ -755,11 +765,41 @@ impl<'a> HistoryMatchFinder<'a> {
         )
     }
 
+    /// `pos` から 4 位置を順に登録する。
+    ///
+    /// 16 バイトを 1 回読み、各位置の 8 バイトをシフトで取り出す。
+    /// 登録順は 1 位置ずつ呼んだ場合と同じである。
+    #[inline]
+    fn insert4(&mut self, pos: usize) {
+        let Some(bytes) = self
+            .input
+            .get(pos..)
+            .and_then(|rest| rest.first_chunk::<16>())
+        else {
+            for offset in 0..4 {
+                self.insert(pos + offset);
+            }
+            return;
+        };
+        let low = u64::from_le_bytes(*bytes[..8].first_chunk::<8>().expect("8 bytes"));
+        let high = u64::from_le_bytes(*bytes[8..].first_chunk::<8>().expect("8 bytes"));
+        for offset in 0..4 {
+            let word = if offset == 0 {
+                low
+            } else {
+                (low >> (offset * 8)) | (high << (64 - offset * 8))
+            };
+            let (index, tag) = self.hash(word);
+            self.slots[index] = slot_entry(pos + offset, tag);
+        }
+    }
+
+    #[inline]
     fn insert(&mut self, pos: usize) {
         if pos + HISTORY_HASH_READ_SIZE <= self.input.len() {
             let word = self.word_at(pos);
-            let hash = self.hash(word);
-            self.slots[hash] = pos as u32;
+            let (index, tag) = self.hash(word);
+            self.slots[index] = slot_entry(pos, tag);
         }
     }
 
@@ -773,11 +813,18 @@ impl<'a> HistoryMatchFinder<'a> {
         repeat: usize,
     ) -> Option<(usize, usize)> {
         let word = self.word_at(pos);
-        let hash = self.hash(word);
-        let candidate = core::mem::replace(&mut self.slots[hash], pos as u32) as usize;
-        let hash_hit = candidate < pos
-            && candidate >= pos.saturating_sub(self.window_size)
-            && self.word_at(candidate) as u32 == word as u32;
+        let (index, tag) = self.hash(word);
+        let entry = core::mem::replace(&mut self.slots[index], slot_entry(pos, tag));
+        // 未登録 (下位 24 ビットが 0) とタグ不一致は入力を読まずに捨てる。
+        // 距離 0 は 2^24 前の位置が化けたもので、候補にならない
+        let distance = (pos + 1).wrapping_sub(entry as usize) & SLOT_POSITION_MASK;
+        let hash_hit = entry & !(SLOT_POSITION_MASK as u32) == tag
+            && entry & SLOT_POSITION_MASK as u32 != 0
+            && distance != 0
+            && distance <= pos
+            && distance <= self.window_size
+            && self.word_at(pos - distance) as u32 == word as u32;
+        let candidate = pos.wrapping_sub(distance);
         let repeat_hit = repeat != 0
             && repeat <= self.window_size
             && repeat <= pos
@@ -807,6 +854,18 @@ impl<'a> HistoryMatchFinder<'a> {
         }
         Some((repeat, repeat_length))
     }
+}
+
+/// ハッシュ表のエントリで位置に使うビット数。窓の上限 (2^23) より大きくする。
+const SLOT_POSITION_BITS: u32 = 24;
+/// ハッシュ表のエントリの位置部分のマスク。
+const SLOT_POSITION_MASK: usize = (1 << SLOT_POSITION_BITS) - 1;
+const _: () = assert!(MAX_WINDOW_LOG < SLOT_POSITION_BITS);
+
+/// ハッシュ表の 1 エントリ (下位 24 ビットが「位置 + 1」の剰余、上位 8 ビットがタグ)。
+#[inline]
+fn slot_entry(pos: usize, tag: u32) -> u32 {
+    tag | ((pos + 1) & SLOT_POSITION_MASK) as u32
 }
 
 /// ブロック内のシーケンス列を貪欲マッチングで求める。
@@ -953,9 +1012,9 @@ fn find_sequences_history(
                 // pos は探索時に登録済み。両端だけを位置順に登録し、次の探索に
                 // 近い候補を残す。短いマッチでは両端が重なるので全体を 1 回辿る。
                 if length > 6 {
-                    for offset in [1, 2, 3, 4, length - 2, length - 1] {
-                        finder.insert(pos + offset);
-                    }
+                    finder.insert4(pos + 1);
+                    finder.insert(pos + length - 2);
+                    finder.insert(pos + length - 1);
                 } else {
                     for offset in 1..length {
                         finder.insert(pos + offset);
@@ -1508,14 +1567,23 @@ fn write_raw_literals_section(literals: &[u8], out: &mut Vec<u8>) {
 /// コピーしない。
 struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
+    /// 次に書き込むバイト位置 (`out` は余白を含めて先に広げてある)
+    pos: usize,
     buffer: u64,
     buffered: u32,
 }
 
 impl<'a> BitWriter<'a> {
-    fn new(out: &'a mut Vec<u8>) -> Self {
+    /// `max_bytes` は書き込むバイト数の上限 (終端を含む)。
+    ///
+    /// 出力を上限 + 8 バイトまで先に広げ、書き込みのたびに `Vec` の
+    /// 容量を確かめないようにする。`finish` で実際の長さに切り詰める。
+    fn new(out: &'a mut Vec<u8>, max_bytes: usize) -> Self {
+        let pos = out.len();
+        out.resize(pos + max_bytes + 8, 0);
         Self {
             out,
+            pos,
             buffer: 0,
             buffered: 0,
         }
@@ -1524,22 +1592,19 @@ impl<'a> BitWriter<'a> {
     /// `value` の下位 `nb_bits` ビットを LSB から順に追加する。
     #[inline(always)]
     fn push(&mut self, value: u64, nb_bits: u32) {
-        if nb_bits == 0 {
-            return;
-        }
         debug_assert!(nb_bits <= 56);
-        let mask = (1u64 << nb_bits) - 1;
+        // nb_bits が 0 でも 64 ビットのシフトにならないよう 2 回に分ける
+        let mask = ((1u64 << 1) << nb_bits).wrapping_sub(1) >> 1;
         self.buffer |= (value & mask) << self.buffered;
         self.buffered += nb_bits;
-        // 完成したバイトは 1 回の memcpy でまとめて書き出す。
-        // バイト単位で Vec を伸ばすより速い。
+        // 8 バイトを固定長で書き、完成したバイト数だけ位置を進める。
+        // 可変長のコピーは WebAssembly で memory.copy の呼び出しになる
         let bytes = (self.buffered / 8) as usize;
-        if bytes > 0 {
-            self.out
-                .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
-            self.buffer >>= bytes * 8;
-            self.buffered -= (bytes * 8) as u32;
-        }
+        self.out[self.pos..self.pos + 8].copy_from_slice(&self.buffer.to_le_bytes());
+        self.pos += bytes;
+        // bytes は最大 7 なので 64 ビットのシフトにはならない
+        self.buffer >>= bytes * 8;
+        self.buffered -= (bytes * 8) as u32;
         debug_assert!(self.buffered < 8);
     }
 
@@ -1548,10 +1613,8 @@ impl<'a> BitWriter<'a> {
         self.buffer |= 1u64 << self.buffered;
         self.buffered += 1;
         let bytes = self.buffered.div_ceil(8) as usize;
-        if bytes > 0 {
-            self.out
-                .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
-        }
+        self.out[self.pos..self.pos + 8].copy_from_slice(&self.buffer.to_le_bytes());
+        self.out.truncate(self.pos + bytes);
     }
 }
 
@@ -1818,7 +1881,10 @@ fn write_sequences_section(sequences: &[Sequence], out: &mut Vec<u8>) -> bool {
     let mut ml_walk = prepare_sequence_table(ml_plan, last.ml, &MATCH_LENGTH_TYPE_SPEC, out);
 
     // RLE モードも同じ手順を使える。0 ビットのフィールドは出力されない。
-    let mut writer = BitWriter::new(out);
+    // 1 シーケンスは最大で state 26 ビットと追加ビット 63 ビット、
+    // 最後に初期 state 26 ビットと終端 1 ビットを書く
+    let max_bytes = (count * (26 + 63)).div_ceil(8) + 8;
+    let mut writer = BitWriter::new(out, max_bytes);
     // デコード順のフィールドを逆順に書き出す。
     // 連続するフィールドは 1 回の push にまとめ、呼び出し回数を減らす。
     for (index, code) in codes.iter().enumerate().rev() {
