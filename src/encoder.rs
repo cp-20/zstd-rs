@@ -818,6 +818,61 @@ impl<'a> HistoryMatchFinder<'a> {
         let word = self.word_at(pos);
         let (index, tag) = self.hash(word);
         let entry = core::mem::replace(&mut self.slots[index], slot_entry(pos, tag));
+        self.evaluate(pos, word, entry, tag, max_length, repeat)
+    }
+
+    /// 連続して探索する 2 つの位置 `pos` と `next` を、まとめて探索する。
+    ///
+    /// 2 つのバケットを先に両方読んでおき、ハッシュ表の読み出しの待ち時間を
+    /// 重ねる。結果は `pos`、`next` の順に [`best_match`](Self::best_match) を
+    /// 呼んだ場合と同じである。`pos` で見つかれば `next` は探索も登録もしない。
+    ///
+    /// 戻り値は、見つかった位置 (`pos` か `next`) とマッチである。
+    #[inline]
+    fn best_match_pair(
+        &mut self,
+        pos: usize,
+        next: usize,
+        block_end: usize,
+        repeat: usize,
+        next_repeat: usize,
+    ) -> (usize, Option<(usize, usize)>) {
+        let word = self.word_at(pos);
+        let next_word = self.word_at(next);
+        let (index, tag) = self.hash(word);
+        let (next_index, next_tag) = self.hash(next_word);
+        let entry = self.slots[index];
+        let next_entry = self.slots[next_index];
+        let new_entry = slot_entry(pos, tag);
+        self.slots[index] = new_entry;
+        // 同じバケットなら、順に処理した場合は pos の登録後の値を読む
+        let next_entry = if next_index == index {
+            new_entry
+        } else {
+            next_entry
+        };
+        if let Some(found) = self.evaluate(pos, word, entry, tag, block_end - pos, repeat) {
+            return (pos, Some(found));
+        }
+        self.slots[next_index] = slot_entry(next, next_tag);
+        (
+            next,
+            self.evaluate(next, next_word, next_entry, next_tag, block_end - next, next_repeat),
+        )
+    }
+
+    /// `pos` のバケットから読んだ `entry` とリピートオフセットを照合して、
+    /// マッチを選ぶ。
+    #[inline(always)]
+    fn evaluate(
+        &self,
+        pos: usize,
+        word: u64,
+        entry: u32,
+        tag: u32,
+        max_length: usize,
+        repeat: usize,
+    ) -> Option<(usize, usize)> {
         // 未登録 (下位 24 ビットが 0) とタグ不一致は入力を読まずに捨てる。
         // 距離 0 は 2^24 前の位置が化けたもので、候補にならない
         let distance = (pos + 1).wrapping_sub(entry as usize) & SLOT_POSITION_MASK;
@@ -990,7 +1045,17 @@ fn find_sequences_history(
         // マッチはブロックの終端を超えて伸ばせない
         let max_length = block_end - pos;
         let repeat_distance = reps[usize::from(pos == literals_start)] as usize;
-        let selected = finder.best_match(pos, max_length, repeat_distance);
+        // 次に探索する位置も同時に引く。next は literals_start より後なので、
+        // そこで試すリピートオフセットは Repeated_Offset1 である
+        let next = pos + 1 + ((pos - literals_start) >> 7);
+        let selected = if next + MIN_MATCH <= search_end {
+            let (found_at, selected) =
+                finder.best_match_pair(pos, next, block_end, repeat_distance, reps[0] as usize);
+            pos = found_at;
+            selected
+        } else {
+            finder.best_match(pos, max_length, repeat_distance)
+        };
         match selected {
             Some((distance, length)) => {
                 // 同じ距離のまま、まだ消費していないリテラルをマッチに取り込む。
