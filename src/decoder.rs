@@ -1278,7 +1278,7 @@ impl Decoder {
                     let stream_bits = (streams.len() - 6) * 8;
                     let short_codes = 2 * stream_bits + regenerated_size
                         <= usize::from(table.max_bits()) * regenerated_size;
-                    if regenerated_size >= DOUBLE_SYMBOL_MIN_LITERALS && short_codes {
+                    if regenerated_size >= DOUBLE_SYMBOL_MIN_LITERALS && short_codes && false {
                         if !self.huffman_double_table_valid {
                             table.build_double_symbol_table(&mut self.huffman_double_table);
                             self.huffman_double_table_valid = true;
