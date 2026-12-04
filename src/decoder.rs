@@ -93,10 +93,7 @@ const SEQUENCE_TABLES_LEN: usize = 3 * SEQUENCE_TABLE_SIZE;
 const OF_TABLE_START: usize = SEQUENCE_TABLE_SIZE;
 const ML_TABLE_START: usize = 2 * SEQUENCE_TABLE_SIZE;
 
-/// 1 段目で一度に復号するシーケンスの数。
-const SEQUENCE_BATCH: usize = 64;
-
-/// 1 段目で復号し、2 段目で実行するシーケンス。オフセットは解決済みである。
+/// 復号したシーケンス。オフセットは解決済みである。
 #[derive(Debug, Clone, Copy, Default)]
 struct DecodedSequence {
     literals_length: u32,
@@ -1620,15 +1617,11 @@ struct SequenceRun<'a> {
 /// シーケンスを復号して実行し、`buf` の `op_start` から書き込む。
 /// 戻り値は書き込み後の位置である。
 ///
-/// 2 段に分けて処理する。1 段目でビット列から最大 [`SEQUENCE_BATCH`] 個の
-/// シーケンスを読んでオフセットまで解決し、2 段目でリテラルとマッチを
-/// コピーする。1 つのループで両方を行うと同時に使う変数が多く、
-/// WebAssembly を実行する V8 ではレジスタに収まらない分がスタックへの
-/// 退避と読み戻しになる。段ごとに使う変数を減らしてこれを避ける。
+/// あるシーケンスでオフセットの解決に失敗したら、そのシーケンスのリテラルまでを
+/// 実行してから、そのエラーを返す。
 ///
-/// エラーの優先順位は 1 つのループで処理した場合と同じにする。
-/// あるシーケンスでオフセットの解決に失敗したら、それより前のシーケンスと、
-/// そのシーケンスのリテラルまでを実行してから、そのエラーを返す。
+/// 復号と実行を 2 段に分ける (数十個ずつまとめて復号してから実行する) 形も
+/// 試したが、Chromium での計測では 1 つずつ処理するより遅かった。
 fn execute_sequences(
     run: &SequenceRun<'_>,
     reader: &mut BackwardBitReader<'_>,
@@ -1643,44 +1636,46 @@ fn execute_sequences(
     let mut op = op_start;
     // リピートオフセットはループ中ローカルに持ち、成功したときだけ書き戻す
     let mut repeat_offsets = *repeat_offsets_out;
-    let mut batch = [DecodedSequence::default(); SEQUENCE_BATCH];
-    let mut done = 0usize;
-    while done < run.nb_sequences {
-        let count = (run.nb_sequences - done).min(SEQUENCE_BATCH);
-        let is_final_batch = done + count == run.nb_sequences;
-        let (decoded, decode_error) = decode_sequence_batch(
+    for index in 0..run.nb_sequences {
+        let is_last = index + 1 == run.nb_sequences;
+        let sequence = match decode_sequence(
             run.tables,
             reader,
             &mut states,
             &mut repeat_offsets,
-            &mut batch[..count],
-            is_final_batch,
-        );
-        for sequence in &batch[..decoded] {
-            copy_sequence_literals(run, buf, literals, &mut op, &mut literals_cursor, sequence)?;
-            let offset = sequence.offset;
-            let length = sequence.match_length as usize;
-            // 辞書由来のリピートオフセットが 0 の場合は遅い経路でエラーにする
-            if offset != 0 && offset <= (op - run.frame_start) as u64 && offset <= run.window_size {
-                copy_match_fast(buf, op, offset as usize, length);
-            } else {
-                copy_match_slow(
-                    offset,
-                    length,
-                    run.frame_start,
+            is_last,
+        ) {
+            Ok(sequence) => sequence,
+            Err((sequence, error)) => {
+                // オフセットの解決に失敗したシーケンスも、リテラルの検査とコピーは先に行う
+                copy_sequence_literals(
+                    run,
                     buf,
-                    op,
-                    run.dictionary_content,
+                    literals,
+                    &mut op,
+                    &mut literals_cursor,
+                    &sequence,
                 )?;
+                return Err(error);
             }
-            op += length;
+        };
+        copy_sequence_literals(run, buf, literals, &mut op, &mut literals_cursor, &sequence)?;
+        let offset = sequence.offset;
+        let length = sequence.match_length as usize;
+        // 辞書由来のリピートオフセットが 0 の場合は遅い経路でエラーにする
+        if offset != 0 && offset <= (op - run.frame_start) as u64 && offset <= run.window_size {
+            copy_match_fast(buf, op, offset as usize, length);
+        } else {
+            copy_match_slow(
+                offset,
+                length,
+                run.frame_start,
+                buf,
+                op,
+                run.dictionary_content,
+            )?;
         }
-        if let Some((sequence, error)) = decode_error {
-            // オフセットの解決に失敗したシーケンスも、リテラルの検査とコピーは先に行う
-            copy_sequence_literals(run, buf, literals, &mut op, &mut literals_cursor, &sequence)?;
-            return Err(error);
-        }
-        done += count;
+        op += length;
     }
 
     // ビットストリームは正確に消費されなければならない
@@ -1698,113 +1693,99 @@ fn execute_sequences(
     Ok(op)
 }
 
-/// `out` の長さだけシーケンスを復号し、オフセットを解決して `out` に書く。
+/// シーケンスを 1 つ復号し、オフセットを解決する。
 ///
-/// 戻り値は書いたシーケンスの数と、オフセットの解決に失敗した場合の
-/// そのシーケンス (オフセットは 0) とエラーである。失敗したシーケンスは
-/// 数に含めない。`is_final_batch` が真なら `out` の最後が全体の最後の
-/// シーケンスで、その state は更新しない。
+/// オフセットの解決に失敗した場合は、そのシーケンス (オフセットは 0) と
+/// エラーを返す。`is_last` が真なら全体の最後のシーケンスで、state は更新しない。
 #[inline(always)]
-fn decode_sequence_batch(
+fn decode_sequence(
     tables: &[SequenceEntry; SEQUENCE_TABLES_LEN],
     reader: &mut BackwardBitReader<'_>,
     states: &mut [usize; 3],
     repeat_offsets: &mut [u64; 3],
-    out: &mut [DecodedSequence],
-    is_final_batch: bool,
-) -> (usize, Option<(DecodedSequence, Error)>) {
+    is_last: bool,
+) -> Result<DecodedSequence, (DecodedSequence, Error)> {
     const STATE_MASK: usize = SEQUENCE_TABLE_SIZE - 1;
     let [mut ll_state, mut of_state, mut ml_state] = *states;
-    let last_index = if is_final_batch {
-        out.len() - 1
+    // state は構築上つねに表の長さ未満なので、マスクは境界検査を
+    // 消すためだけのもの
+    let ll_entry = tables[ll_state & STATE_MASK];
+    let of_entry = tables[OF_TABLE_START + (of_state & STATE_MASK)];
+    let ml_entry = tables[ML_TABLE_START + (ml_state & STATE_MASK)];
+
+    // 追加ビットは offset → ML → LL の順で読む
+    // (RFC 8878 Section 3.1.1.3.2.1.2)
+    let of_extra_nb = u32::from(of_entry.extra_nb);
+    let ml_extra_nb = u32::from(ml_entry.extra_nb);
+    let ll_extra_nb = u32::from(ll_entry.extra_nb);
+    let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
+    // state 更新ビットは追加ビットの直後に LL → ML → OF の順で続く。
+    // 最後のシーケンスは state を更新しない (ビット数を 0 にする)
+    let state_mask = if is_last { 0 } else { u8::MAX };
+    let ll_state_nb = u32::from(ll_entry.state_nb & state_mask);
+    let ml_state_nb = u32::from(ml_entry.state_nb & state_mask);
+    let of_state_nb = u32::from(of_entry.state_nb & state_mask);
+    let total_state_nb = ll_state_nb + ml_state_nb + of_state_nb;
+    let combined_nb = total_extra_nb + total_state_nb;
+    let (of_extra, ml_extra, ll_extra, ll_bits, ml_bits, of_bits);
+    if combined_nb <= 57 {
+        // 通常経路: 追加ビットと state 更新ビットを 1 回の先読みで取り出す。
+        // 各フィールドは分岐なしで上位から順に切り出す
+        let mut bits = reader.peek_left_aligned(combined_nb);
+        of_extra = take_bits(&mut bits, of_extra_nb);
+        ml_extra = take_bits(&mut bits, ml_extra_nb);
+        ll_extra = take_bits(&mut bits, ll_extra_nb);
+        ll_bits = take_bits(&mut bits, ll_state_nb);
+        ml_bits = take_bits(&mut bits, ml_state_nb);
+        of_bits = take_bits(&mut bits, of_state_nb);
+        reader.skip_bits(combined_nb);
     } else {
-        usize::MAX
-    };
-    let mut result = (out.len(), None);
-    for (index, slot) in out.iter_mut().enumerate() {
-        // state は構築上つねに表の長さ未満なので、マスクは境界検査を
-        // 消すためだけのもの
-        let ll_entry = tables[ll_state & STATE_MASK];
-        let of_entry = tables[OF_TABLE_START + (of_state & STATE_MASK)];
-        let ml_entry = tables[ML_TABLE_START + (ml_state & STATE_MASK)];
-
-        // 追加ビットは offset → ML → LL の順で読む
-        // (RFC 8878 Section 3.1.1.3.2.1.2)
-        let of_extra_nb = u32::from(of_entry.extra_nb);
-        let ml_extra_nb = u32::from(ml_entry.extra_nb);
-        let ll_extra_nb = u32::from(ll_entry.extra_nb);
-        let total_extra_nb = of_extra_nb + ml_extra_nb + ll_extra_nb;
-        // state 更新ビットは追加ビットの直後に LL → ML → OF の順で続く。
-        // 最後のシーケンスは state を更新しない (ビット数を 0 にする)
-        let state_mask = if index == last_index { 0 } else { u8::MAX };
-        let ll_state_nb = u32::from(ll_entry.state_nb & state_mask);
-        let ml_state_nb = u32::from(ml_entry.state_nb & state_mask);
-        let of_state_nb = u32::from(of_entry.state_nb & state_mask);
-        let total_state_nb = ll_state_nb + ml_state_nb + of_state_nb;
-        let combined_nb = total_extra_nb + total_state_nb;
-        let (of_extra, ml_extra, ll_extra, ll_bits, ml_bits, of_bits);
-        if combined_nb <= 57 {
-            // 通常経路: 追加ビットと state 更新ビットを 1 回の先読みで取り出す。
-            // 各フィールドは分岐なしで上位から順に切り出す
-            let mut bits = reader.peek_left_aligned(combined_nb);
-            of_extra = take_bits(&mut bits, of_extra_nb);
-            ml_extra = take_bits(&mut bits, ml_extra_nb);
-            ll_extra = take_bits(&mut bits, ll_extra_nb);
-            ll_bits = take_bits(&mut bits, ll_state_nb);
-            ml_bits = take_bits(&mut bits, ml_state_nb);
-            of_bits = take_bits(&mut bits, of_state_nb);
-            reader.skip_bits(combined_nb);
-        } else {
-            // 大きなオフセットで 1 回に収まらない場合は 2 回に分ける
-            // (追加ビットは最大 31 + 16 + 16、state 更新ビットは最大 9 + 9 + 8)
-            let mut bits = reader.peek_left_aligned(total_extra_nb);
-            of_extra = take_bits(&mut bits, of_extra_nb);
-            ml_extra = take_bits(&mut bits, ml_extra_nb);
-            ll_extra = take_bits(&mut bits, ll_extra_nb);
-            reader.skip_bits(total_extra_nb);
-            let mut bits = reader.peek_left_aligned(total_state_nb);
-            ll_bits = take_bits(&mut bits, ll_state_nb);
-            ml_bits = take_bits(&mut bits, ml_state_nb);
-            of_bits = take_bits(&mut bits, of_state_nb);
-            reader.skip_bits(total_state_nb);
-        }
-        let offset_value = u64::from(of_entry.base) + of_extra;
-        let literals_length = ll_entry.base + ll_extra as u32;
-        let match_length = ml_entry.base + ml_extra as u32;
-
-        // オフセット解決とリピートオフセット更新 (RFC 8878 Section 3.1.1.5)
-        match resolve_offset(repeat_offsets, offset_value, literals_length == 0) {
-            Ok(offset) => {
-                *slot = DecodedSequence {
-                    literals_length,
-                    match_length,
-                    offset,
-                };
-            }
-            Err(error) => {
-                let failed = DecodedSequence {
-                    literals_length,
-                    match_length,
-                    offset: 0,
-                };
-                result = (index, Some((failed, error)));
-                break;
-            }
-        }
-
-        // state 更新 (最後のシーケンスでは 0 ビットを足すだけで変化しない)
-        // FSE 表の構築上、次の state は必ず表の長さ未満になる
-        ll_state = usize::from(ll_entry.next_state) + ll_bits as usize;
-        ml_state = usize::from(ml_entry.next_state) + ml_bits as usize;
-        of_state = usize::from(of_entry.next_state) + of_bits as usize;
-        debug_assert!(
-            ll_state < SEQUENCE_TABLE_SIZE
-                && ml_state < SEQUENCE_TABLE_SIZE
-                && of_state < SEQUENCE_TABLE_SIZE
-        );
+        // 大きなオフセットで 1 回に収まらない場合は 2 回に分ける
+        // (追加ビットは最大 31 + 16 + 16、state 更新ビットは最大 9 + 9 + 8)
+        let mut bits = reader.peek_left_aligned(total_extra_nb);
+        of_extra = take_bits(&mut bits, of_extra_nb);
+        ml_extra = take_bits(&mut bits, ml_extra_nb);
+        ll_extra = take_bits(&mut bits, ll_extra_nb);
+        reader.skip_bits(total_extra_nb);
+        let mut bits = reader.peek_left_aligned(total_state_nb);
+        ll_bits = take_bits(&mut bits, ll_state_nb);
+        ml_bits = take_bits(&mut bits, ml_state_nb);
+        of_bits = take_bits(&mut bits, of_state_nb);
+        reader.skip_bits(total_state_nb);
     }
+    let offset_value = u64::from(of_entry.base) + of_extra;
+    let literals_length = ll_entry.base + ll_extra as u32;
+    let match_length = ml_entry.base + ml_extra as u32;
+
+    // オフセット解決とリピートオフセット更新 (RFC 8878 Section 3.1.1.5)
+    let offset = match resolve_offset(repeat_offsets, offset_value, literals_length == 0) {
+        Ok(offset) => offset,
+        Err(error) => {
+            let failed = DecodedSequence {
+                literals_length,
+                match_length,
+                offset: 0,
+            };
+            return Err((failed, error));
+        }
+    };
+
+    // state 更新 (最後のシーケンスでは 0 ビットを足すだけで変化しない)
+    // FSE 表の構築上、次の state は必ず表の長さ未満になる
+    ll_state = usize::from(ll_entry.next_state) + ll_bits as usize;
+    ml_state = usize::from(ml_entry.next_state) + ml_bits as usize;
+    of_state = usize::from(of_entry.next_state) + of_bits as usize;
+    debug_assert!(
+        ll_state < SEQUENCE_TABLE_SIZE
+            && ml_state < SEQUENCE_TABLE_SIZE
+            && of_state < SEQUENCE_TABLE_SIZE
+    );
     *states = [ll_state, of_state, ml_state];
-    result
+    Ok(DecodedSequence {
+        literals_length,
+        match_length,
+        offset,
+    })
 }
 
 /// `op` から `append` バイトを追記できるかを確かめ、できなければ
@@ -1957,11 +1938,13 @@ fn copy_match_fast(buf: &mut [u8], op: usize, offset: usize, length: usize) {
         }
         return;
     }
-    // 8 以上になる offset の倍数を距離として使う
+    // 8 以上になる offset の倍数を距離として使う。offset が 8 未満のときは
+    // 除算を避けて表から引く (offset * ceil(8 / offset))
+    const OVERLAP_DISTANCE: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
     let distance = if offset >= 8 {
         offset
     } else {
-        offset * 8usize.div_ceil(offset)
+        OVERLAP_DISTANCE[offset & 7]
     };
     // 最初の distance バイトだけは 1 バイトずつ周期を作る
     let head = distance.min(length);
