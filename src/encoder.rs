@@ -721,9 +721,23 @@ struct HistoryMatchFinder<'a> {
     /// 2^24 以上古い位置は別の位置に化けるが、候補は必ず入力で照合するため
     /// 正しさには影響しない。
     slots: Vec<u32>,
+    /// 直近の登録だけを持つ小さな表 (L2 キャッシュに収まる大きさ)。
+    ///
+    /// `slots` の複数のバケットを 1 つにまとめたバケットに、最後に登録した
+    /// 位置とそのキー (`slots` の添字とタグ) を持つ。キーが探索中の位置と
+    /// 一致すれば、その位置は `slots` の同じバケットに入っている位置と同じで
+    /// ある (まとめたバケットで最新なら、その中の 1 バケットでも最新)。
+    /// このときは大きな表の読み出しを待たずに候補が決まる。
+    /// 上位 32 ビットがキー、下位 32 ビットが「位置 + 1」(0 は未登録)。
+    recent: Vec<u64>,
+    /// キーから `recent` の添字を得る右シフト量
+    recent_shift: u32,
     hash_shift: u32,
     window_size: usize,
 }
+
+/// [`HistoryMatchFinder::recent`] のバケット数の対数 (2^14 × 8 バイト = 128 KiB)。
+const RECENT_HASH_LOG: u32 = 14;
 
 impl<'a> HistoryMatchFinder<'a> {
     fn new(input: &'a [u8], window_size: usize) -> Self {
@@ -734,25 +748,35 @@ impl<'a> HistoryMatchFinder<'a> {
             .min(1 << HISTORY_HASH_LOG)
             .next_power_of_two()
             .max(2);
+        let index_bits = slots.ilog2();
+        let recent_log = RECENT_HASH_LOG.min(index_bits);
         Self {
             input,
             slots: vec![0; slots],
-            hash_shift: 64 - slots.ilog2(),
+            recent: vec![0; 1 << recent_log],
+            // キーは添字 index_bits ビットとタグ 8 ビット。上位 recent_log ビットを使う
+            recent_shift: index_bits + 8 - recent_log,
+            hash_shift: 64 - index_bits,
             window_size,
         }
     }
 
     /// 参照実装の ZSTD_hash7 と同じく、下位 7 バイトを使ってバケットを選ぶ。
-    /// 戻り値はバケットの添字と、エントリに詰めたタグ (上位 8 ビット) である。
+    /// ハッシュのキー (上位が `slots` の添字、下位 8 ビットがタグ) を返す。
     #[inline]
-    fn hash(&self, word: u64) -> (usize, u32) {
+    fn key(&self, word: u64) -> u32 {
         let product = (word << 8).wrapping_mul(58_295_818_150_454_627);
-        // 添字の下の 8 ビットまでを 1 回のシフトで取り出し、上位を添字、
-        // 下位 8 ビットをタグにする。変数によるシフトを 1 回にするため
-        let bits = product >> (self.hash_shift - 8);
-        let index = (bits >> 8) as usize;
-        let tag = (bits as u32) << SLOT_POSITION_BITS;
-        (index, tag)
+        // 添字の下の 8 ビットまでを 1 回のシフトで取り出す
+        (product >> (self.hash_shift - 8)) as u32
+    }
+
+    /// `pos` を両方の表に登録する。
+    #[inline]
+    fn register(&mut self, key: u32, pos: usize) {
+        let index = (key >> 8) as usize;
+        self.slots[index] = slot_entry(pos, key << SLOT_POSITION_BITS);
+        let recent_index = (key >> self.recent_shift) as usize;
+        self.recent[recent_index] = (u64::from(key) << 32) | (pos as u64 + 1);
     }
 
     /// 位置 `pos` から 8 バイトを読む (ハッシュ計算用)。
@@ -792,8 +816,8 @@ impl<'a> HistoryMatchFinder<'a> {
             } else {
                 (low >> (offset * 8)) | (high << (64 - offset * 8))
             };
-            let (index, tag) = self.hash(word);
-            self.slots[index] = slot_entry(pos + offset, tag);
+            let key = self.key(word);
+            self.register(key, pos + offset);
         }
     }
 
@@ -801,8 +825,8 @@ impl<'a> HistoryMatchFinder<'a> {
     fn insert(&mut self, pos: usize) {
         if pos + HISTORY_HASH_READ_SIZE <= self.input.len() {
             let word = self.word_at(pos);
-            let (index, tag) = self.hash(word);
-            self.slots[index] = slot_entry(pos, tag);
+            let key = self.key(word);
+            self.register(key, pos);
         }
     }
 
@@ -816,8 +840,21 @@ impl<'a> HistoryMatchFinder<'a> {
         repeat: usize,
     ) -> Option<(usize, usize)> {
         let word = self.word_at(pos);
-        let (index, tag) = self.hash(word);
-        let entry = core::mem::replace(&mut self.slots[index], slot_entry(pos, tag));
+        let key = self.key(word);
+        let index = (key >> 8) as usize;
+        let tag = key << SLOT_POSITION_BITS;
+        let recent_index = (key >> self.recent_shift) as usize;
+        let recent = core::mem::replace(
+            &mut self.recent[recent_index],
+            (u64::from(key) << 32) | (pos as u64 + 1),
+        );
+        let entry = if (recent >> 32) as u32 == key && recent as u32 != 0 {
+            // 小さな表で決まった。大きな表のエントリは、この位置を指している
+            self.slots[index] = slot_entry(pos, tag);
+            slot_entry(recent as u32 as usize - 1, tag)
+        } else {
+            core::mem::replace(&mut self.slots[index], slot_entry(pos, tag))
+        };
         // 未登録 (下位 24 ビットが 0) とタグ不一致は入力を読まずに捨てる。
         // 距離 0 は 2^24 前の位置が化けたもので、候補にならない
         let distance = (pos + 1).wrapping_sub(entry as usize) & SLOT_POSITION_MASK;
