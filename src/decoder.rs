@@ -94,7 +94,7 @@ const OF_TABLE_START: usize = SEQUENCE_TABLE_SIZE;
 const ML_TABLE_START: usize = 2 * SEQUENCE_TABLE_SIZE;
 
 /// 1 段目で一度に復号するシーケンスの数。
-const SEQUENCE_BATCH: usize = 64;
+const SEQUENCE_BATCH: usize = 1;
 
 /// 1 段目で復号し、2 段目で実行するシーケンス。オフセットは解決済みである。
 #[derive(Debug, Clone, Copy, Default)]
