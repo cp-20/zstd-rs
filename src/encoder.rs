@@ -747,8 +747,11 @@ impl<'a> HistoryMatchFinder<'a> {
     #[inline]
     fn hash(&self, word: u64) -> (usize, u32) {
         let product = (word << 8).wrapping_mul(58_295_818_150_454_627);
-        let index = (product >> self.hash_shift) as usize;
-        let tag = ((product >> (self.hash_shift - 8)) as u32) << SLOT_POSITION_BITS;
+        // 添字の下の 8 ビットまでを 1 回のシフトで取り出し、上位を添字、
+        // 下位 8 ビットをタグにする。変数によるシフトを 1 回にするため
+        let bits = product >> (self.hash_shift - 8);
+        let index = (bits >> 8) as usize;
+        let tag = (bits as u32) << SLOT_POSITION_BITS;
         (index, tag)
     }
 
@@ -1284,10 +1287,24 @@ fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Opti
         return None;
     }
 
-    // 頻度表を作る
+    // ストリーム構成 (参照実装 ZSTD_compressLiterals と同じ 256 の閾値)
+    let four_streams = literals.len() >= FOUR_STREAMS_MIN_LITERALS;
+    let chunk = if four_streams {
+        literals.len().div_ceil(4)
+    } else {
+        literals.len()
+    };
+    // 頻度表をストリームごとに作る。各ストリームのビット数は、
+    // この頻度と符号長の積和で求まるので、リテラルを走査し直さなくてよい
+    let mut stream_counts = [[0u32; 256]; 4];
+    for (counts, part) in stream_counts.iter_mut().zip(literals.chunks(chunk)) {
+        for &byte in part {
+            counts[usize::from(byte)] += 1;
+        }
+    }
     let mut counts = [0u32; 256];
-    for &byte in literals {
-        counts[usize::from(byte)] += 1;
+    for (symbol, total) in counts.iter_mut().enumerate() {
+        *total = stream_counts.iter().map(|counts| counts[symbol]).sum();
     }
     let largest = counts.iter().copied().max().expect("counts are not empty");
     let len = literals.len() as u32;
@@ -1346,28 +1363,21 @@ fn build_huffman_plan(literals: &[u8], last_tree_weights: Option<&[u8]>) -> Opti
         _ => None,
     }?;
 
-    // ストリーム構成 (参照実装 ZSTD_compressLiterals と同じ 256 の閾値)
-    let four_streams = literals.len() >= FOUR_STREAMS_MIN_LITERALS;
-
     // 各ストリームのビット数とバイト数を正確に計算する
-    let chunk = if four_streams {
-        literals.len().div_ceil(4)
-    } else {
-        literals.len()
-    };
     let mut streams: Vec<(usize, usize)> = Vec::new();
     let mut cursor = 0usize;
     let stream_count = if four_streams { 4 } else { 1 };
-    for stream_index in 0..stream_count {
+    for (stream_index, counts) in stream_counts.iter().enumerate().take(stream_count) {
         let count = if stream_index < 3 && four_streams {
             chunk
         } else {
             literals.len() - cursor
         };
-        let mut bits = 0u64;
-        for &byte in &literals[cursor..cursor + count] {
-            bits += u64::from(encoding.codes[usize::from(byte)].1);
-        }
+        let bits: u64 = counts
+            .iter()
+            .zip(&encoding.codes)
+            .map(|(&n, &(_, nb))| u64::from(n) * u64::from(nb))
+            .sum();
         // 終端 1 ビットを含めてバイト境界に切り上げる
         let bytes = (bits + 1).div_ceil(8);
         streams.push((count, bytes as usize));
