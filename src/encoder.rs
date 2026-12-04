@@ -736,8 +736,9 @@ impl<'a> HistoryMatchFinder<'a> {
             .max(2);
         Self {
             input,
+            // 2 エントリで 1 バケット
             slots: vec![0; slots],
-            hash_shift: 64 - slots.ilog2(),
+            hash_shift: 64 - (slots / 2).max(2).ilog2(),
             window_size,
         }
     }
@@ -753,6 +754,26 @@ impl<'a> HistoryMatchFinder<'a> {
         let index = (bits >> 8) as usize;
         let tag = (bits as u32) << SLOT_POSITION_BITS;
         (index, tag)
+    }
+
+    #[inline]
+    fn register(&mut self, index: usize, entry: u32) {
+        let pair = &mut self.slots[2 * index..2 * index + 2];
+        pair[1] = pair[0];
+        pair[0] = entry;
+    }
+
+    /// `entry` が `pos` の候補として有効なら、その距離を返す。
+    #[inline(always)]
+    fn candidate_distance(&self, pos: usize, word: u64, entry: u32, tag: u32) -> Option<usize> {
+        let distance = (pos + 1).wrapping_sub(entry as usize) & SLOT_POSITION_MASK;
+        (entry & !(SLOT_POSITION_MASK as u32) == tag
+            && entry & SLOT_POSITION_MASK as u32 != 0
+            && distance != 0
+            && distance <= pos
+            && distance <= self.window_size
+            && self.word_at(pos - distance) as u32 == word as u32)
+            .then_some(distance)
     }
 
     /// 位置 `pos` から 8 バイトを読む (ハッシュ計算用)。
@@ -793,7 +814,7 @@ impl<'a> HistoryMatchFinder<'a> {
                 (low >> (offset * 8)) | (high << (64 - offset * 8))
             };
             let (index, tag) = self.hash(word);
-            self.slots[index] = slot_entry(pos + offset, tag);
+            self.register(index, slot_entry(pos + offset, tag));
         }
     }
 
@@ -802,7 +823,7 @@ impl<'a> HistoryMatchFinder<'a> {
         if pos + HISTORY_HASH_READ_SIZE <= self.input.len() {
             let word = self.word_at(pos);
             let (index, tag) = self.hash(word);
-            self.slots[index] = slot_entry(pos, tag);
+            self.register(index, slot_entry(pos, tag));
         }
     }
 
@@ -817,25 +838,10 @@ impl<'a> HistoryMatchFinder<'a> {
     ) -> Option<(usize, usize)> {
         let word = self.word_at(pos);
         let (index, tag) = self.hash(word);
-        let entry = core::mem::replace(&mut self.slots[index], slot_entry(pos, tag));
-        // 未登録 (下位 24 ビットが 0) とタグ不一致は入力を読まずに捨てる。
-        // 距離 0 は 2^24 前の位置が化けたもので、候補にならない
-        let distance = (pos + 1).wrapping_sub(entry as usize) & SLOT_POSITION_MASK;
-        let hash_hit = entry & !(SLOT_POSITION_MASK as u32) == tag
-            && entry & SLOT_POSITION_MASK as u32 != 0
-            && distance != 0
-            && distance <= pos
-            && distance <= self.window_size
-            && self.word_at(pos - distance) as u32 == word as u32;
-        let candidate = pos.wrapping_sub(distance);
-        let repeat_hit = repeat != 0
-            && repeat <= self.window_size
-            && repeat <= pos
-            && self.word_at(pos - repeat) as u32 == word as u32;
-        if !hash_hit && !repeat_hit {
-            return None;
-        }
-        let length = |candidate| {
+        let first = self.slots[2 * index];
+        let second = self.slots[2 * index + 1];
+        self.register(index, slot_entry(pos, tag));
+        let length = |candidate: usize| {
             MIN_MATCH
                 + common_prefix_len(
                     self.input,
@@ -844,12 +850,32 @@ impl<'a> HistoryMatchFinder<'a> {
                     max_length - MIN_MATCH,
                 )
         };
+        // 2 つの候補のうち長い方 (同じなら新しい方) を選ぶ
+        let mut best: Option<(usize, usize)> = None;
+        for entry in [first, second] {
+            if let Some(distance) = self.candidate_distance(pos, word, entry, tag) {
+                let l = length(pos - distance);
+                if best.is_none_or(|(_, bl)| l > bl) {
+                    best = Some((distance, l));
+                }
+            }
+        }
+        let hash_hit = best.is_some();
+        let (distance, best_length) = best.unwrap_or((0, 0));
+        let candidate = pos.wrapping_sub(distance);
+        let repeat_hit = repeat != 0
+            && repeat <= self.window_size
+            && repeat <= pos
+            && self.word_at(pos - repeat) as u32 == word as u32;
+        if !hash_hit && !repeat_hit {
+            return None;
+        }
         if !repeat_hit {
-            return Some((pos - candidate, length(candidate)));
+            return Some((pos - candidate, best_length));
         }
         let repeat_length = length(pos - repeat);
         if hash_hit && candidate != pos - repeat {
-            let hash_length = length(candidate);
+            let hash_length = best_length;
             // 後方延長前にリピートコードを使える候補なら、1 バイト短くても優先する。
             if hash_length > repeat_length + 1 {
                 return Some((pos - candidate, hash_length));
